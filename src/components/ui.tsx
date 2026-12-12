@@ -115,11 +115,18 @@ export function bytes(n: number): string {
   return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
 }
 
-export function Target({ value }: { value?: string }) {
+export function Target({ value, confirmed }: { value?: string; confirmed?: string }) {
   if (!value) return null;
   return (
-    <p className="text-xs text-muted">
-      Scanned <span className="font-mono text-fg">{value}</span>
-    </p>
+    <div className="space-y-0.5 text-xs text-muted">
+      <p>
+        Scanned <span className="font-mono text-fg">{value}</span>
+      </p>
+      {confirmed && (
+        <p>
+          Public target: polite mode (up to 32 connections, 100 per second). Permission confirmed {confirmed}.
+        </p>
+      )}
+    </div>
   );
 }

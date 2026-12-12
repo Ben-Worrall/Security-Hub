@@ -703,6 +703,7 @@ mod tests {
                     timeout: Duration::from_millis(500),
                     concurrency: 4,
                     grab_banners: true,
+                    max_rate: None,
                 },
                 safe_checks: true,
             },

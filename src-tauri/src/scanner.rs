@@ -67,6 +67,9 @@ pub struct ScanParams {
     pub timeout: Duration,
     pub concurrency: usize,
     pub grab_banners: bool,
+    /// Most probes started per second across all workers (None = no limit).
+    /// Used for public targets so a scan doesn't look like an attack.
+    pub max_rate: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
@@ -195,12 +198,20 @@ pub async fn run_scan(
     let total = params.hosts.len() * params.ports.len();
     let params = Arc::new(params);
     let next = Arc::new(AtomicUsize::new(0));
+    // Shared pacing: each probe takes the next free time slot.
+    let pacer = params.max_rate.filter(|&r| r > 0).map(|rate| {
+        (
+            Duration::from_secs(1) / rate,
+            Arc::new(tokio::sync::Mutex::new(Instant::now())),
+        )
+    });
 
     // A fixed pool of workers pulls probes from a shared counter, so at most
     // `concurrency` sockets are open at once and memory stays flat.
     let mut workers = tokio::task::JoinSet::new();
     for _ in 0..params.concurrency.min(total).max(1) {
         let (params, next, should_stop) = (params.clone(), next.clone(), should_stop.clone());
+        let pacer = pacer.clone();
         workers.spawn(async move {
             let mut tally = WorkerTally::default();
             loop {
@@ -210,6 +221,18 @@ pub async fn run_scan(
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 if i >= total {
                     break;
+                }
+                if let Some((interval, slot)) = &pacer {
+                    let start = {
+                        let mut next_slot = slot.lock().await;
+                        let start = (*next_slot).max(Instant::now());
+                        *next_slot = start + *interval;
+                        start
+                    };
+                    tokio::time::sleep_until(start.into()).await;
+                    if should_stop() {
+                        break;
+                    }
                 }
                 let host = params.hosts[i / params.ports.len()];
                 let port = params.ports[i % params.ports.len()];
@@ -295,6 +318,7 @@ mod tests {
             timeout: Duration::from_millis(300),
             concurrency: 20,
             grab_banners: true,
+            max_rate: None,
         }
     }
 
@@ -331,6 +355,23 @@ mod tests {
         let mut p = params(vec![open]);
         p.grab_banners = false;
         assert_eq!(run_scan(p, never()).await.open_ports[0].banner, None);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_spaces_out_probes() {
+        let mut p = params((1..=21).collect());
+        p.timeout = Duration::from_millis(100);
+        p.max_rate = Some(50); // one probe every 20 ms
+        let started = Instant::now();
+        let r = run_scan(p, never()).await;
+        let s = r.summary;
+        assert_eq!(s.open + s.closed + s.filtered, 21);
+        // 21 probes need 20 gaps of 20 ms, even with 20 workers.
+        assert!(
+            started.elapsed() >= Duration::from_millis(390),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

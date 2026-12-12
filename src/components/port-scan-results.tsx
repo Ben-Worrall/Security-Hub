@@ -7,7 +7,7 @@ export function PortScanResults({ result }: { result: PortScanResult }) {
   const s = result.summary;
   return (
     <div className="space-y-4">
-      <Target value={s.target} />
+      <Target value={s.target} confirmed={s.permission_confirmed} />
       <Stats
         items={[
           ["Open", s.open, "text-accent"],

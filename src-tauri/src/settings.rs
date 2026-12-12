@@ -23,6 +23,8 @@ pub struct Settings {
     pub max_hosts_per_job: usize,
     pub max_probes_per_job: usize,
     pub max_result_bytes: usize,
+    /// Keep finished results on disk (History). Off = nothing is written.
+    pub save_history: bool,
 }
 
 impl Default for Settings {
@@ -44,6 +46,7 @@ struct RawSettings {
     job_timeout_seconds: u64,
     max_hosts_per_job: u64,
     max_probes_per_job: u64,
+    save_history: bool,
 }
 
 impl Default for RawSettings {
@@ -57,6 +60,7 @@ impl Default for RawSettings {
             job_timeout_seconds: 300,
             max_hosts_per_job: 256,
             max_probes_per_job: 20_000,
+            save_history: true,
         }
     }
 }
@@ -96,6 +100,7 @@ impl RawSettings {
             max_hosts_per_job: in_range("maxHostsPerJob", self.max_hosts_per_job, 1, 65_536)?,
             max_probes_per_job: in_range("maxProbesPerJob", self.max_probes_per_job, 1, 1_000_000)?,
             max_result_bytes: 2 * 1024 * 1024,
+            save_history: self.save_history,
         })
     }
 }
@@ -138,6 +143,8 @@ mod tests {
         let s = parse(r#"{"maxProbesPerJob": 500, "allowedTargets": "10.10.0.0/16"}"#).unwrap();
         assert_eq!(s.max_probes_per_job, 500);
         assert_eq!(s.max_active_jobs, 10);
+        assert!(s.save_history);
+        assert!(!parse(r#"{"saveHistory": false}"#).unwrap().save_history);
     }
 
     #[test]

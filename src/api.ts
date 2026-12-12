@@ -3,12 +3,13 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
-import type { Job } from "./types";
+import type { HistoryEntry, Job, ScanDiff } from "./types";
 
 export type AppInfo = {
   version: string;
   settingsPath: string;
   settingsError: string | null;
+  historyEnabled: boolean;
 };
 
 export type Result<T> = { ok: true; data: T } | { ok: false; error: string };
@@ -34,4 +35,8 @@ export const api = {
   listJobs: () => call<Job[]>("list_jobs"),
   cancelJob: (id: string) => call<Job>("cancel_job", { id }),
   appInfo: () => call<AppInfo>("app_info"),
+  listHistory: () => call<HistoryEntry[]>("list_history"),
+  deleteHistory: (id: string) => call<null>("delete_history", { id }),
+  clearHistory: () => call<null>("clear_history"),
+  compareScans: (oldId: string, newId: string) => call<ScanDiff>("compare_scans", { oldId, newId }),
 };

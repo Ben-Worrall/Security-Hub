@@ -12,7 +12,7 @@ export function VulnResults({ result }: { result: VulnResult }) {
   const s = result.summary;
   return (
     <div className="space-y-6">
-      <Target value={s.target} />
+      <Target value={s.target} confirmed={s.permission_confirmed} />
       <Stats
         items={[
           ["Risk", <span className="font-sans text-lg font-semibold">{s.risk}</span>, RISK_TONE[s.risk] ?? "text-accent"],

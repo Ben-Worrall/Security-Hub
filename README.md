@@ -36,6 +36,11 @@ The app checks for updates when it starts. When one is available, an
 Everything runs on your computer. Capture files and emails are never uploaded,
 and links or attachments in emails are inspected, never opened.
 
+**History and comparison.** Finished runs are saved on your computer (last
+200) and can be reopened, exported or deleted. Tick two port scans or two
+vulnerability scans to see what changed: newly open ports, closed ports,
+changed service versions, and new or fixed findings.
+
 ## Why it is small
 
 Built with [Tauri](https://tauri.app): the interface uses the web view that
@@ -70,7 +75,8 @@ Tauri's IPC.
 
 | Risk | Control |
 |---|---|
-| Scanning networks you don't own | Target allowlist (private ranges by default); public targets only after an explicit "I have permission" confirmation; multicast, broadcast and reserved ranges always refused; host and probe limits per job |
+| Scanning networks you don't own | Target allowlist (private ranges by default); public targets only after an explicit "I have permission" confirmation, which is recorded with the time in results and reports; multicast, broadcast and reserved ranges always refused; host and probe limits per job |
+| Public scans looking like an attack | Public targets are scanned politely: at most 32 parallel connections and 100 new connections per second |
 | Hostname tricks (DNS rebinding) | A hostname is resolved once (5 s timeout, at most 4 lookups at a time), the address is checked like a typed IP, and the scan uses that address only; results show both name and address |
 | Hostile data (e.g. service banners) running as code | Banners reduced to printable ASCII and length-capped; React escapes output; CSP allows only bundled scripts and no network access from the page |
 | Malformed or malicious input | All validation in Rust; unknown fields rejected; strict IPv4 parsing (no leading-zero tricks) |
@@ -78,10 +84,11 @@ Tauri's IPC.
 | File access from the interface | Files are sent as bytes; the backend never opens a path from the interface. Reports are built in Rust from stored results and written to Downloads under a generated name that never overwrites |
 | Reports as an attack vector | Every value is escaped; HTML reports carry `default-src 'none'`, so they cannot run scripts |
 | Active checks going too far | Only run against hosts the checked scan reached; read-only probes (banner, `PING`, anonymous login, `GET /`), no exploit payloads; can be switched off |
-| Interface compromise reaching the OS | Only seven app commands plus the updater are exposed; minimal capability permissions; prototype freezing |
+| Saved history | Stored only in the app's data folder; written atomically (temp file + rename); read back as untrusted (size caps, ids checked so a tampered index can't point at other files, unknown fields rejected); capped at 200 entries; delete one or clear all; can be switched off with `"saveHistory": false` |
+| Interface compromise reaching the OS | Only eleven app commands plus the updater are exposed; minimal capability permissions; prototype freezing |
 | Malicious or tampered updates | Updates must carry a valid signature from the project's private key (minisign); downloaded over HTTPS from this repo's releases |
 | Resource exhaustion / leaks | Bounded job store with TTL, capped concurrency, per-job timeout, result size cap; sockets closed on drop; socket leak test |
-| Supply chain | Lockfiles, `cargo audit` and `npm audit` in CI, GitHub Actions pinned to commit SHAs |
+| Supply chain | Lockfiles; in CI: `cargo-deny` (known vulnerabilities, crates.io only, permissive licenses), `npm audit`, CodeQL code scanning (Rust, TypeScript, workflows); Dependabot update PRs; GitHub Actions pinned to commit SHAs |
 
 ## Development
 
@@ -145,6 +152,7 @@ are used.
 {
   "allowedTargets": "192.168.56.0/24,10.10.0.0/16",
   "maxProbesPerJob": 20000,
-  "jobTimeoutSeconds": 300
+  "jobTimeoutSeconds": 300,
+  "saveHistory": true
 }
 ```

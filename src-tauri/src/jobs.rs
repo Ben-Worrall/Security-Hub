@@ -13,12 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
+use crate::history::History;
 use crate::settings::Settings;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Queued,
@@ -61,6 +62,16 @@ pub struct JobManager {
     jobs: Arc<Mutex<Vec<Job>>>, // insertion order = oldest first; small (<= max_stored_jobs)
     slots: Arc<Semaphore>,
     settings: Settings,
+    history: Option<Arc<History>>,
+}
+
+/// Job ids are 22 URL-safe base64 characters; this also accepts the test ids.
+/// Nothing else is ever used as a file name or looked up.
+pub fn valid_id(id: &str) -> bool {
+    (16..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn now() -> f64 {
@@ -81,7 +92,14 @@ impl JobManager {
             jobs: Arc::new(Mutex::new(Vec::new())),
             slots: Arc::new(Semaphore::new(settings.max_concurrent_jobs)),
             settings,
+            history: None,
         }
+    }
+
+    /// Also save every finished job that has results to `history`.
+    pub fn with_history(mut self, history: Option<Arc<History>>) -> Self {
+        self.history = history;
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Job>> {
@@ -124,6 +142,7 @@ impl JobManager {
         };
 
         let (jobs, slots, id) = (self.jobs.clone(), self.slots.clone(), view.id.clone());
+        let history = self.history.clone();
         let (timeout, max_result) = (self.settings.job_timeout, self.settings.max_result_bytes);
         // Tauri's runtime, so this works from both sync and async commands.
         tauri::async_runtime::spawn(async move {
@@ -167,13 +186,22 @@ impl JobManager {
                 Ok(value) => (Status::Succeeded, Some(value), None),
                 Err(message) => (Status::Failed, None, Some(message)),
             };
+            let mut finished_view = None;
             update(&mut |j| {
                 j.view.status = status;
                 j.view.result = result.take();
                 j.view.error = error.take();
                 j.view.finished_at = Some(now());
                 j.finished = Some(Instant::now());
+                if history.is_some() && j.view.result.is_some() {
+                    finished_view = Some(j.view.clone());
+                }
             });
+            if let (Some(history), Some(view)) = (history, finished_view) {
+                // File writes happen off the async threads. A failed save only
+                // loses the history entry, never the live result.
+                let _ = tauri::async_runtime::spawn_blocking(move || history.record(&view)).await;
+            }
         });
         Ok(view)
     }
@@ -253,6 +281,42 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("jobs did not finish");
+    }
+
+    #[tokio::test]
+    async fn finished_jobs_are_saved_to_history() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("history-test-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let history = Arc::new(History::open(dir.clone(), 1024 * 1024));
+        let m = JobManager::new(Settings::default()).with_history(Some(history.clone()));
+        let job = m
+            .submit(
+                "port-scanner",
+                quick(serde_json::json!({"summary": {"target": "10.0.0.1", "open": 3}})),
+            )
+            .unwrap();
+        // A failed job without results is not saved.
+        m.submit("port-scanner", |_| {
+            Box::pin(async { Err("boom".to_string()) })
+        })
+        .unwrap();
+        settle(&m).await;
+        for _ in 0..200 {
+            if !history.list().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let saved = History::open(dir.clone(), 1024 * 1024).list();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            (saved[0].id.as_str(), saved[0].label.as_str()),
+            (job.id.as_str(), "10.0.0.1 · 3 open")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

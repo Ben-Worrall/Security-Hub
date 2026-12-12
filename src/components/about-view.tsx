@@ -36,7 +36,8 @@ export function AboutView() {
         <p className="mt-4 font-medium">Files stay on this computer</p>
         <p className="mt-1 text-muted">
           Captures and emails are analysed inside the app and never uploaded. Links and attachments in emails are
-          inspected, never opened. Passwords found in captures are always hidden.
+          inspected, never opened. Passwords found in captures are always hidden. History is saved only in this
+          app's own folder on your computer, and can be deleted from the History page.
         </p>
       </div>
 

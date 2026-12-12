@@ -43,7 +43,7 @@ const allowPublic: ToolInput = {
   label: "I own this target or have permission to scan it",
   type: "consent",
   default: false,
-  help: "Needed for public IPs and hostnames outside your local network. Scanning systems without permission is illegal in many countries.",
+  help: "Needed for public IPs and hostnames outside your local network. Public targets are scanned politely (fewer, slower connections). Scanning systems without permission is illegal in many countries.",
 };
 const timeout: ToolInput = { name: "timeout_ms", label: "Timeout (ms)", type: "integer", default: 500, min: 50, max: 5000 };
 const concurrency: ToolInput = {

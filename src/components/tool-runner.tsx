@@ -46,7 +46,6 @@ export function ToolRunner({ toolId }: { toolId: string }) {
   const [job, setJob] = useState<Job | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [saved, setSaved] = useState<string | null>(null);
 
   // Poll the job until it finishes. Cleanup stops the timer and ignores late
   // replies, so switching views mid-scan leaks nothing.
@@ -75,7 +74,6 @@ export function ToolRunner({ toolId }: { toolId: string }) {
     if (!tool) return;
     setError(null);
     setJob(null);
-    setSaved(null);
 
     if (tool.file) {
       let bytes: Uint8Array;
@@ -106,13 +104,6 @@ export function ToolRunner({ toolId }: { toolId: string }) {
     setSubmitting(false);
     if (!res.ok) return setError(res.error);
     setJobId(res.data.id);
-  }
-
-  async function save(format: "html" | "md" | "json") {
-    if (!job) return;
-    const res = await api.saveReport(job.id, format);
-    if (res.ok) setSaved(res.data);
-    else setError(res.error);
   }
 
   const active = job?.status === "queued" || job?.status === "running";
@@ -175,33 +166,49 @@ export function ToolRunner({ toolId }: { toolId: string }) {
         </div>
       </form>
 
-      {job && (
-        <section className="space-y-4">
-          <div className="flex items-center gap-3">
-            <h2 className="text-lg font-semibold">Results</h2>
-            <Badge value={job.status} />
-            {job.result && (
-              <div className="ml-auto flex items-center gap-2">
-                {tool.id === "vuln-scanner" && (
-                  <>
-                    <SaveButton label="Save HTML report" onClick={() => void save("html")} />
-                    <SaveButton label="Markdown" onClick={() => void save("md")} />
-                  </>
-                )}
-                <SaveButton label="Export JSON" onClick={() => void save("json")} />
-              </div>
-            )}
-          </div>
-          {saved && (
-            <p className="selectable text-sm text-muted">
-              Saved to <span className="font-mono text-fg">{saved}</span>
-            </p>
-          )}
-          {job.error && <p className="text-sm text-danger">{job.error}</p>}
-          {job.result && <Results tool={tool.id} result={job.result} />}
-        </section>
-      )}
+      {job && <ResultPanel key={job.id} job={job} />}
     </div>
+  );
+}
+
+/** A job's results with its save/export buttons. Used by the tools and History. */
+export function ResultPanel({ job }: { job: Job }) {
+  const [saved, setSaved] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  async function save(format: "html" | "md" | "json") {
+    setSaveError(null);
+    const res = await api.saveReport(job.id, format);
+    if (res.ok) setSaved(res.data);
+    else setSaveError(res.error);
+  }
+
+  return (
+    <section className="space-y-4">
+      <div className="flex items-center gap-3">
+        <h2 className="text-lg font-semibold">Results</h2>
+        <Badge value={job.status} />
+        {job.result && (
+          <div className="ml-auto flex items-center gap-2">
+            {job.tool === "vuln-scanner" && (
+              <>
+                <SaveButton label="Save HTML report" onClick={() => void save("html")} />
+                <SaveButton label="Markdown" onClick={() => void save("md")} />
+              </>
+            )}
+            <SaveButton label="Export JSON" onClick={() => void save("json")} />
+          </div>
+        )}
+      </div>
+      {saved && (
+        <p className="selectable text-sm text-muted">
+          Saved to <span className="font-mono text-fg">{saved}</span>
+        </p>
+      )}
+      {saveError && <p className="text-sm text-danger">{saveError}</p>}
+      {job.error && <p className="text-sm text-danger">{job.error}</p>}
+      {job.result && <Results tool={job.tool} result={job.result} />}
+    </section>
   );
 }
 

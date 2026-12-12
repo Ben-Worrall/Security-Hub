@@ -1,20 +1,26 @@
 //! The only functions the window can call. Every input is validated here;
 //! the UI's own checks are a convenience, not a security boundary.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{InvokeBody, Request};
 use tauri::{AppHandle, Manager, State};
 
-use crate::jobs::{JobManager, JobView, StopCheck, ToolFuture};
-use crate::net::{is_hostname, parse_ports, parse_target, InputError};
+use crate::history::{Entry, History};
+use crate::jobs::{valid_id, JobManager, JobView, StopCheck, ToolFuture};
+use crate::net::{is_allowed, is_hostname, parse_ports, parse_target, InputError};
 use crate::scanner::{run_scan, ScanParams};
 use crate::settings::Settings;
 use crate::vuln::{run_vuln_scan, VulnParams};
 
 const MAX_CAPTURE_BYTES: usize = 25 * 1024 * 1024;
 const MAX_EMAIL_BYTES: usize = 10 * 1024 * 1024;
+/// Public targets are scanned politely: fewer parallel connections and a cap
+/// on new connections per second, so ISPs and firewalls don't see an attack.
+const PUBLIC_MAX_CONCURRENCY: usize = 32;
+const PUBLIC_MAX_RATE: u32 = 100;
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 /// At most this many hostname lookups run at once, so the window can't tie up
 /// the resolver's thread pool.
@@ -26,6 +32,8 @@ pub struct AppState {
     pub jobs: JobManager,
     pub settings: Settings,
     pub info: AppInfo,
+    /// None when saving history is switched off in settings.json.
+    pub history: Option<Arc<History>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -34,6 +42,7 @@ pub struct AppInfo {
     pub version: String,
     pub settings_path: String,
     pub settings_error: Option<String>,
+    pub history_enabled: bool,
 }
 
 fn default_ports() -> String {
@@ -162,17 +171,21 @@ async fn port_scan_params(
     })
 }
 
-/// Encode a result and record which target it was for.
+/// Encode a result and record which target it was for. For a public target
+/// it also records that the user confirmed permission, and when.
 fn encode_with_target<T: Serialize>(
     result: &T,
     target: String,
+    permission_confirmed: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
     let mut v = serde_json::to_value(result).map_err(|_| "Could not encode result".to_string())?;
-    if let Some(summary) = v
-        .get_mut("summary")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        summary.insert("target".into(), serde_json::Value::String(target));
+    if let Some(summary) = v.get_mut("summary").and_then(Value::as_object_mut) {
+        summary.insert("target".into(), Value::String(target));
+        if let Some(when) = permission_confirmed {
+            summary.insert("permission_confirmed".into(), Value::String(when));
+            summary.insert("polite".into(), Value::Bool(true));
+        }
     }
     Ok(v)
 }
@@ -202,20 +215,20 @@ fn check_scan(input: PortScanInput, settings: &Settings) -> Result<ScanParams, I
             settings.max_probes_per_job
         )));
     }
+    let public = hosts.iter().any(|&h| !is_allowed(h, &settings.allowed));
+    let concurrency = input.concurrency as usize;
     Ok(ScanParams {
         hosts,
         ports,
         timeout: Duration::from_millis(input.timeout_ms),
-        concurrency: input.concurrency as usize,
+        concurrency: if public {
+            concurrency.min(PUBLIC_MAX_CONCURRENCY)
+        } else {
+            concurrency
+        },
         grab_banners: input.grab_banners,
+        max_rate: public.then_some(PUBLIC_MAX_RATE),
     })
-}
-
-fn valid_job_id(id: &str) -> bool {
-    (16..=32).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[tauri::command]
@@ -229,23 +242,26 @@ pub async fn submit_job(
             let Checked { params, target } = port_scan_params(params, &state.settings)
                 .await
                 .map_err(|e| e.0)?;
+            // Public targets are paced, and only allowed once permission was confirmed.
+            let confirmed = params.max_rate.map(|_| crate::report::now_utc());
             state
                 .jobs
                 .submit("port-scanner", move |stop: StopCheck| -> ToolFuture {
-                    Box::pin(
-                        async move { encode_with_target(&run_scan(params, stop).await, target) },
-                    )
+                    Box::pin(async move {
+                        encode_with_target(&run_scan(params, stop).await, target, confirmed)
+                    })
                 })
         }
         "vuln-scanner" => {
             let Checked { params, target } = vuln_scan_params(params, &state.settings)
                 .await
                 .map_err(|e| e.0)?;
+            let confirmed = params.scan.max_rate.map(|_| crate::report::now_utc());
             state
                 .jobs
                 .submit("vuln-scanner", move |stop: StopCheck| -> ToolFuture {
                     Box::pin(async move {
-                        encode_with_target(&run_vuln_scan(params, stop).await, target)
+                        encode_with_target(&run_vuln_scan(params, stop).await, target, confirmed)
                     })
                 })
         }
@@ -328,10 +344,10 @@ pub fn save_report(
     id: String,
     format: String,
 ) -> Result<String, String> {
-    if !valid_job_id(&id) {
+    if !valid_id(&id) {
         return Err("Invalid job id".into());
     }
-    let job = state.jobs.get(&id).ok_or("Job not found")?;
+    let job = find_job(&state, &id).ok_or("Job not found")?;
     let result = job
         .result
         .as_ref()
@@ -356,12 +372,72 @@ pub fn save_report(
     crate::report::write_new(&dir, &job.tool, ext, contents.as_bytes())
 }
 
+/// A live job, or else a saved one from history.
+fn find_job(state: &AppState, id: &str) -> Option<JobView> {
+    state
+        .jobs
+        .get(id)
+        .or_else(|| state.history.as_ref()?.get(id))
+}
+
 #[tauri::command]
-pub fn get_job(state: State<'_, AppState>, id: String) -> Result<JobView, String> {
-    if !valid_job_id(&id) {
+pub async fn get_job(state: State<'_, AppState>, id: String) -> Result<JobView, String> {
+    if !valid_id(&id) {
         return Err("Invalid job id".into());
     }
-    state.jobs.get(&id).ok_or_else(|| "Job not found".into())
+    find_job(&state, &id).ok_or_else(|| "Job not found".into())
+}
+
+fn history(state: &AppState) -> Result<&History, String> {
+    state
+        .history
+        .as_deref()
+        .ok_or_else(|| "History is switched off in settings.json".into())
+}
+
+#[tauri::command]
+pub fn list_history(state: State<'_, AppState>) -> Vec<Entry> {
+    state.history.as_ref().map(|h| h.list()).unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn delete_history(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    if !valid_id(&id) {
+        return Err("Invalid job id".into());
+    }
+    history(&state)?.delete(&id)
+}
+
+#[tauri::command]
+pub async fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
+    history(&state)?.clear()
+}
+
+/// Compare two scans of the same kind (port or vulnerability scans).
+#[tauri::command]
+pub async fn compare_scans(
+    state: State<'_, AppState>,
+    old_id: String,
+    new_id: String,
+) -> Result<crate::compare::Diff, String> {
+    if !valid_id(&old_id) || !valid_id(&new_id) || old_id == new_id {
+        return Err("Pick two different scans".into());
+    }
+    let old = find_job(&state, &old_id).ok_or("Scan not found")?;
+    let new = find_job(&state, &new_id).ok_or("Scan not found")?;
+    if old.tool != new.tool || !matches!(old.tool.as_str(), "port-scanner" | "vuln-scanner") {
+        return Err("Only two port scans or two vulnerability scans can be compared".into());
+    }
+    // Always compare older → newer, whichever order they were picked in.
+    let (old, new) = if old.created_at <= new.created_at {
+        (old, new)
+    } else {
+        (new, old)
+    };
+    match (&old.result, &new.result) {
+        (Some(a), Some(b)) => Ok(crate::compare::compare(a, b)),
+        _ => Err("Both scans need results".into()),
+    }
 }
 
 #[tauri::command]
@@ -371,7 +447,7 @@ pub fn list_jobs(state: State<'_, AppState>) -> Vec<JobView> {
 
 #[tauri::command]
 pub fn cancel_job(state: State<'_, AppState>, id: String) -> Result<JobView, String> {
-    if !valid_job_id(&id) {
+    if !valid_id(&id) {
         return Err("Invalid job id".into());
     }
     state.jobs.cancel(&id).ok_or_else(|| "Job not found".into())
@@ -442,6 +518,17 @@ mod tests {
             ok.params.scan.hosts,
             vec![std::net::Ipv4Addr::new(203, 0, 113, 7)]
         );
+        // Public scans are paced and use fewer connections.
+        assert_eq!(ok.params.scan.max_rate, Some(PUBLIC_MAX_RATE));
+        assert_eq!(ok.params.scan.concurrency, PUBLIC_MAX_CONCURRENCY);
+        // Local scans keep the user's settings, even with the box ticked.
+        let local = vuln_scan_params(json!({"target": "10.0.0.1", "allow_public": true}), &s())
+            .await
+            .unwrap();
+        assert_eq!(
+            (local.params.scan.max_rate, local.params.scan.concurrency),
+            (None, 100)
+        );
     }
 
     /// No network needed: a failed lookup is reported by name, and an IP
@@ -464,12 +551,17 @@ mod tests {
 
     #[test]
     fn result_records_target() {
+        let local = encode_with_target(&json!({"summary": {}}), "10.0.0.1".into(), None).unwrap();
+        assert!(local["summary"].get("permission_confirmed").is_none());
         let v = encode_with_target(
             &json!({"summary": {"open": 1}}),
             "a.example (1.2.3.4)".into(),
+            Some("2026-12-12 15:00 UTC".into()),
         )
         .unwrap();
         assert_eq!(v["summary"]["target"], "a.example (1.2.3.4)");
+        assert_eq!(v["summary"]["permission_confirmed"], "2026-12-12 15:00 UTC");
+        assert_eq!(v["summary"]["polite"], true);
     }
 
     #[tokio::test]
@@ -483,56 +575,105 @@ mod tests {
         assert!(e.0.contains("probes"));
     }
 
-    /// The real IPC path: raw bytes in the body, tool name in a header.
-    #[test]
-    fn submit_file_over_ipc() {
-        use tauri::ipc::{CallbackFn, InvokeBody};
-        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
-        use tauri::webview::InvokeRequest;
+    type MockApp = (
+        tauri::App<tauri::test::MockRuntime>,
+        tauri::WebviewWindow<tauri::test::MockRuntime>,
+    );
 
+    fn mock_app(history: Option<Arc<History>>) -> MockApp {
+        use tauri::test::{mock_builder, mock_context, noop_assets};
         let settings = s();
         let app = mock_builder()
             .manage(AppState {
-                jobs: JobManager::new(settings.clone()),
+                jobs: JobManager::new(settings.clone()).with_history(history.clone()),
                 settings,
                 info: AppInfo {
                     version: "test".into(),
                     settings_path: String::new(),
                     settings_error: None,
+                    history_enabled: history.is_some(),
                 },
+                history,
             })
-            .invoke_handler(tauri::generate_handler![submit_file, get_job])
+            .invoke_handler(tauri::generate_handler![
+                submit_job,
+                submit_file,
+                get_job,
+                list_history,
+                delete_history,
+                compare_scans
+            ])
             .build(mock_context(noop_assets()))
             .unwrap();
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
-        let call = |cmd: &str, body: InvokeBody, tool: Option<&str>| {
-            let mut headers = tauri::http::HeaderMap::new();
-            if let Some(t) = tool {
-                headers.insert("x-tool", t.parse().unwrap());
-            }
-            get_ipc_response(
-                &webview,
-                InvokeRequest {
-                    cmd: cmd.into(),
-                    callback: CallbackFn(0),
-                    error: CallbackFn(1),
-                    // The window's origin differs by platform.
-                    url: if cfg!(windows) {
-                        "http://tauri.localhost"
-                    } else {
-                        "tauri://localhost"
-                    }
-                    .parse()
-                    .unwrap(),
-                    body,
-                    headers,
-                    invoke_key: INVOKE_KEY.into(),
-                },
+        (app, webview)
+    }
+
+    /// Call a command the way the window does.
+    fn ipc(
+        webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+        cmd: &str,
+        body: InvokeBody,
+        tool: Option<&str>,
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        use tauri::ipc::CallbackFn;
+        use tauri::test::{get_ipc_response, INVOKE_KEY};
+        use tauri::webview::InvokeRequest;
+        let mut headers = tauri::http::HeaderMap::new();
+        if let Some(t) = tool {
+            headers.insert("x-tool", t.parse().unwrap());
+        }
+        get_ipc_response(
+            webview,
+            InvokeRequest {
+                cmd: cmd.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                // The window's origin differs by platform.
+                url: if cfg!(windows) {
+                    "http://tauri.localhost"
+                } else {
+                    "tauri://localhost"
+                }
+                .parse()
+                .unwrap(),
+                body,
+                headers,
+                invoke_key: INVOKE_KEY.into(),
+            },
+        )
+        .map(|r| r.deserialize::<serde_json::Value>().unwrap())
+    }
+
+    /// Poll get_job until the job leaves the queue.
+    fn wait_for(
+        webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+        id: &str,
+    ) -> serde_json::Value {
+        let mut done = serde_json::Value::Null;
+        for _ in 0..250 {
+            done = ipc(
+                webview,
+                "get_job",
+                InvokeBody::Json(json!({ "id": id })),
+                None,
             )
-            .map(|r| r.deserialize::<serde_json::Value>().unwrap())
-        };
+            .unwrap();
+            if done["status"] != "queued" && done["status"] != "running" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        done
+    }
+
+    /// The real IPC path: raw bytes in the body, tool name in a header.
+    #[test]
+    fn submit_file_over_ipc() {
+        let (_app, webview) = mock_app(None);
+        let call = |cmd: &str, body: InvokeBody, tool: Option<&str>| ipc(&webview, cmd, body, tool);
 
         let frame = crate::pcap::tests::eth_ipv4(
             [10, 0, 0, 1],
@@ -547,20 +688,7 @@ mod tests {
             Some("pcap-analyzer"),
         )
         .unwrap();
-        let id = job["id"].as_str().unwrap().to_string();
-        let mut done = serde_json::Value::Null;
-        for _ in 0..100 {
-            done = call(
-                "get_job",
-                InvokeBody::Json(serde_json::json!({ "id": id })),
-                None,
-            )
-            .unwrap();
-            if done["status"] == "succeeded" {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let done = wait_for(&webview, job["id"].as_str().unwrap());
         assert_eq!(done["status"], "succeeded", "{done}");
         assert_eq!(done["result"]["dns_queries"][0]["name"], "lab.test");
 
@@ -591,14 +719,107 @@ mod tests {
 
     #[test]
     fn job_id_format() {
-        assert!(valid_job_id("abcdefghijklmnopqrstuv"));
+        assert!(valid_id("abcdefghijklmnopqrstuv"));
         for bad in [
             "short",
             "../../etc/passwd/xxxxxxxx",
             &"a".repeat(33),
             "abcdefghijklmnop qrst",
         ] {
-            assert!(!valid_job_id(bad), "{bad}");
+            assert!(!valid_id(bad), "{bad}");
         }
+    }
+
+    /// Two real scans over IPC, saved to history, then compared.
+    #[test]
+    fn history_and_compare_over_ipc() {
+        let _io = crate::IO_TEST_LOCK.blocking_lock();
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("history-test-ipc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let history = Arc::new(History::open(dir.clone(), 2 * 1024 * 1024));
+        let (_app, webview) = mock_app(Some(history.clone()));
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let scan = |a: u16, b: u16| {
+            let job = ipc(
+                &webview,
+                "submit_job",
+                InvokeBody::Json(json!({
+                    "tool": "port-scanner",
+                    "params": {"target": "127.0.0.1", "ports": format!("{a},{b}"), "grab_banners": false}
+                })),
+                None,
+            )
+            .unwrap();
+            let id = job["id"].as_str().unwrap().to_string();
+            assert_eq!(wait_for(&webview, &id)["status"], "succeeded");
+            // Saving happens just after the job finishes.
+            for _ in 0..100 {
+                if history.list().iter().any(|e| e.id == id) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            id
+        };
+
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = first.local_addr().unwrap().port();
+        let b = free_port();
+        let old = scan(a, b);
+        drop(first);
+        let Ok(_second) = std::net::TcpListener::bind(("127.0.0.1", b)) else {
+            return; // port taken by something else meanwhile; nothing to test
+        };
+        let new = scan(a, b);
+
+        let listed = ipc(&webview, "list_history", InvokeBody::default(), None).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+        assert_eq!(listed[0]["label"], "127.0.0.1 · 1 open");
+
+        // Picked newest first: still compared old → new.
+        let diff = ipc(
+            &webview,
+            "compare_scans",
+            InvokeBody::Json(json!({"oldId": new, "newId": old})),
+            None,
+        )
+        .unwrap();
+        assert_eq!(diff["opened"][0]["port"], b, "{diff}");
+        assert_eq!(diff["closed"][0]["port"], a, "{diff}");
+        assert_eq!(diff["same_target"], true);
+
+        // Same id twice, a bad id, and an unknown id are refused.
+        for (x, y) in [
+            (old.as_str(), old.as_str()),
+            ("../x", new.as_str()),
+            ("aaaaaaaaaaaaaaaaaaaaaa", new.as_str()),
+        ] {
+            let r = ipc(
+                &webview,
+                "compare_scans",
+                InvokeBody::Json(json!({"oldId": x, "newId": y})),
+                None,
+            );
+            assert!(r.is_err(), "{x} {y}");
+        }
+
+        // A deleted entry is gone from the list and can no longer be opened.
+        ipc(
+            &webview,
+            "delete_history",
+            InvokeBody::Json(json!({"id": old})),
+            None,
+        )
+        .unwrap();
+        assert_eq!(history.list().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

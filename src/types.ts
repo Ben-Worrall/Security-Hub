@@ -25,6 +25,7 @@ export type PortScanResult = {
     duration_s: number;
     complete: boolean;
     target?: string;
+    permission_confirmed?: string;
   };
   open_ports: OpenPort[];
 };
@@ -42,6 +43,7 @@ export type VulnResult = {
     complete: boolean;
     safe_checks: boolean;
     target?: string;
+    permission_confirmed?: string;
   };
   findings: {
     host: string;
@@ -112,4 +114,27 @@ export type EmailResult = {
   links: { url: string; host: string; text: string | null; flags: string[] }[];
   attachments: { filename: string; content_type: string; size: number; flags: string[] }[];
   findings: { severity: "high" | "medium" | "low" | "info"; title: string; detail: string; points: number }[];
+};
+
+export type HistoryEntry = {
+  id: string;
+  tool: string;
+  status: JobStatus;
+  created_at: number;
+  finished_at: number | null;
+  label: string;
+};
+
+type DiffPort = { host: string; port: number; service: string; banner: string | null };
+type DiffFinding = { host: string; port: number; severity: string; title: string };
+
+export type ScanDiff = {
+  opened: DiffPort[];
+  closed: DiffPort[];
+  changed: { before: DiffPort; after: DiffPort }[];
+  unchanged: number;
+  new_findings: DiffFinding[];
+  fixed_findings: DiffFinding[];
+  both_complete: boolean;
+  same_target: boolean;
 };

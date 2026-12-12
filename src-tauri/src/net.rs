@@ -87,6 +87,11 @@ pub fn parse_allowlist(raw: &str) -> Result<Vec<Cidr>, String> {
     Ok(out)
 }
 
+/// True if `ip` is inside one of the allowed (local) networks.
+pub fn is_allowed(ip: Ipv4Addr, allowed: &[Cidr]) -> bool {
+    allowed.iter().any(|c| c.contains(u32::from(ip)))
+}
+
 /// Addresses that are never scanned, even with permission given: "this
 /// network" (0.0.0.0/8), multicast (224.0.0.0/4), and reserved/broadcast
 /// (240.0.0.0/4, which includes 255.255.255.255).

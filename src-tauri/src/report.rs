@@ -67,6 +67,11 @@ fn now_secs() -> u64 {
 }
 
 /// Days-from-civil (UTC) so the report can show a readable date without a date library.
+/// The current time, e.g. "2026-12-12 15:04 UTC".
+pub fn now_utc() -> String {
+    utc_date(now_secs())
+}
+
 fn utc_date(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let (h, m) = ((secs % 86_400) / 3600, (secs % 3600) / 60);
@@ -97,6 +102,13 @@ pub fn vuln_markdown(r: &Value) -> String {
         n(sum, "hosts"),
         n(sum, "open_ports"),
     );
+    let confirmed = s(sum, "permission_confirmed");
+    if !confirmed.is_empty() {
+        out.push_str(&format!(
+            "_Public target: the user confirmed they own it or have permission to scan it ({})._\n\n",
+            md(confirmed)
+        ));
+    }
     out.push_str("## Findings\n\n");
     let findings = list(r, "findings");
     if findings.is_empty() {
@@ -160,6 +172,13 @@ pub fn vuln_html(r: &Value, app_version: &str) -> String {
         card("Hosts", n(sum, "hosts").to_string()),
         card("Open ports", n(sum, "open_ports").to_string()),
     );
+    let confirmed = s(sum, "permission_confirmed");
+    if !confirmed.is_empty() {
+        body.push_str(&format!(
+            "<p class=\"muted\">Public target: the user confirmed they own it or have permission to scan it ({}).</p>",
+            esc(confirmed)
+        ));
+    }
     body.push_str("<h2>Findings</h2>");
     let findings = list(r, "findings");
     if findings.is_empty() {
@@ -247,7 +266,7 @@ mod tests {
 
     fn sample() -> Value {
         json!({
-            "summary": {"risk": "High", "critical": 0, "high": 1, "medium": 0, "low": 0, "hosts": 1, "open_ports": 1, "target": "<b>x</b>.example (10.0.0.5)"},
+            "summary": {"risk": "High", "critical": 0, "high": 1, "medium": 0, "low": 0, "hosts": 1, "open_ports": 1, "target": "<b>x</b>.example (10.0.0.5)", "permission_confirmed": "2026-12-12 <i>"},
             "findings": [{
                 "host": "10.0.0.5", "port": 80, "severity": "high",
                 "title": "<script>alert(1)</script>", "description": "d", "remediation": "r",
@@ -263,6 +282,7 @@ mod tests {
         assert!(!html.contains("<script>") && !html.contains("<img"));
         assert!(html.contains("&lt;script&gt;"));
         assert!(html.contains("&lt;b&gt;x&lt;/b&gt;.example (10.0.0.5)"));
+        assert!(html.contains("have permission to scan it (2026-12-12 &lt;i&gt;)"));
         assert!(html.contains("default-src 'none'"));
     }
 
@@ -271,6 +291,7 @@ mod tests {
         let text = vuln_markdown(&sample());
         assert!(text.contains("\\<script\\>"));
         assert!(text.contains("\\|"));
+        assert!(text.contains("have permission to scan it (2026-12-12 \\<i\\>)"));
     }
 
     #[test]
