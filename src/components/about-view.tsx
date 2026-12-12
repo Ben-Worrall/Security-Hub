@@ -31,6 +31,11 @@ export function AboutView() {
           Scans are limited to private lab ranges: 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12 and
           192.168.0.0/16. Hostnames are not accepted.
         </p>
+        <p className="mt-4 font-medium">Files stay on this computer</p>
+        <p className="mt-1 text-muted">
+          Captures and emails are analysed inside the app and never uploaded. Links and attachments in emails are
+          inspected, never opened. Passwords found in captures are always hidden.
+        </p>
       </div>
 
       {info && (

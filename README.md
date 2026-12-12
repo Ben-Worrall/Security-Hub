@@ -23,13 +23,16 @@ The app checks for updates when it starts. When one is available, an
 
 ## Tools
 
-| Tool | Status | What it does |
-|---|---|---|
-| Port Scanner | Done | Concurrent TCP connect scan, banner grabbing, service detection |
-| PCAP Analyzer | Planned | Protocol breakdown, top talkers, timeline from capture files |
-| Lightweight IDS | Planned | Rule-based detection of scans, spoofing, floods, tunnelling (MITRE ATT&CK mapped) |
-| Vulnerability Scanner | Planned | Match discovered services to CVEs, ranked report |
-| Phishing Email Analyzer | Planned | SPF/DKIM/DMARC checks, header tracing, URL reputation |
+| Tool | What it does |
+|---|---|
+| Port Scanner | Concurrent TCP connect scan, banner grabbing, service detection |
+| Vulnerability Scanner | Port scan, then known-vulnerable versions (e.g. vsftpd 2.3.4, Apache 2.4.49, regreSSHion), anonymous FTP, Redis/VNC without a password, exposed `.git`, directory listing, missing security headers. Saves an HTML or Markdown report |
+| PCAP Analyzer | Reads pcap and pcapng: protocols, top talkers, conversations, service ports, DNS lookups, TLS server names (SNI), HTTP requests |
+| Intrusion Detector | Rules over a capture: port scans, ping sweeps, SYN floods, ARP spoofing, cleartext logins (FTP, POP3, IMAP, HTTP Basic, Telnet; passwords always hidden), DNS tunnelling, backdoor ports |
+| Phishing Analyzer | Reads a raw email or `.eml`: SPF/DKIM/DMARC results, From/Reply-To mismatches, spoofed display names, brand impersonation, disguised and lookalike links, risky attachments (double extensions, right-to-left tricks), pressure wording. Gives a 0–100 score |
+
+Everything runs on your computer. Capture files and emails are never uploaded,
+and links or attachments in emails are inspected, never opened.
 
 ## Why it is small
 
@@ -48,6 +51,11 @@ macOS and Linux) instead of bundling a browser. The backend is Rust.
 │      ├─ commands.rs  validates every input (serde, deny unknown)  │
 │      ├─ jobs.rs      bounded queue, timeouts, cancellation        │
 │      ├─ scanner.rs   async TCP connect scan (tokio)               │
+│      ├─ vuln.rs      service checks on scan results               │
+│      ├─ pcap.rs      pcap/pcapng reader and packet decoder        │
+│      ├─ pcap_analyzer.rs / ids.rs   traffic summary, detections   │
+│      ├─ email.rs     MIME parser and phishing checks              │
+│      ├─ report.rs    escaped HTML/Markdown reports                │
 │      ├─ net.rs       target allowlist, CIDR and port parsing      │
 │      └─ updater      signed updates from GitHub Releases          │
 └───────────────────────────────────────────────────────────────────┘
@@ -63,7 +71,11 @@ Tauri's IPC.
 | Scanning networks you don't own | Target allowlist (private ranges by default); IPv4/CIDR only, no hostnames (blocks DNS rebinding); host and probe limits per job |
 | Hostile data (e.g. service banners) running as code | Banners reduced to printable ASCII and length-capped; React escapes output; CSP allows only bundled scripts and no network access from the page |
 | Malformed or malicious input | All validation in Rust; unknown fields rejected; strict IPv4 parsing (no leading-zero tricks) |
-| Interface compromise reaching the OS | Only five app commands plus the updater are exposed; minimal capability permissions; prototype freezing |
+| Hostile capture files and emails | Hand-written parsers with every read bounds-checked (no panics: fuzz-style tests mutate thousands of inputs); size limits (25 MB captures, 10 MB emails); capped tables, MIME depth and part counts |
+| File access from the interface | Files are sent as bytes; the backend never opens a path from the interface. Reports are built in Rust from stored results and written to Downloads under a generated name that never overwrites |
+| Reports as an attack vector | Every value is escaped; HTML reports carry `default-src 'none'`, so they cannot run scripts |
+| Active checks going too far | Only run against hosts the allowlisted scan reached; read-only probes (banner, `PING`, anonymous login, `GET /`), no exploit payloads; can be switched off |
+| Interface compromise reaching the OS | Only seven app commands plus the updater are exposed; minimal capability permissions; prototype freezing |
 | Malicious or tampered updates | Updates must carry a valid signature from the project's private key (minisign); downloaded over HTTPS from this repo's releases |
 | Resource exhaustion / leaks | Bounded job store with TTL, capped concurrency, per-job timeout, result size cap; sockets closed on drop; socket leak test |
 | Supply chain | Lockfiles, `cargo audit` and `npm audit` in CI, GitHub Actions pinned to commit SHAs |

@@ -2,13 +2,22 @@ import { useEffect, useState, type ReactNode } from "react";
 
 import { api } from "./api";
 import { AboutView } from "./components/about-view";
-import { HistoryIcon, InfoIcon, RadarIcon, ShieldIcon } from "./components/icons";
+import { AlertIcon, BugIcon, HistoryIcon, InfoIcon, MailIcon, RadarIcon, ShieldIcon, WaveIcon } from "./components/icons";
 import { JobsView } from "./components/jobs-view";
 import { ToolRunner } from "./components/tool-runner";
 import { UpdateControl } from "./components/update-control";
 import { toolManifests } from "./manifests";
 
 type View = { kind: "tool"; id: string } | { kind: "jobs" } | { kind: "about" };
+
+const TOOL_ICONS: Record<string, ReactNode> = {
+  "port-scanner": <RadarIcon />,
+  "vuln-scanner": <BugIcon />,
+  "pcap-analyzer": <WaveIcon />,
+  "intrusion-detector": <AlertIcon />,
+  "phishing-analyzer": <MailIcon />,
+};
+const CATEGORIES = ["Recon", "Traffic", "Email"] as const;
 
 function NavItem({ icon, label, active, onClick }: { icon: ReactNode; label: string; active: boolean; onClick: () => void }) {
   return (
@@ -43,25 +52,31 @@ export function App() {
   return (
     <div className="flex h-full">
       <aside className="flex w-56 shrink-0 flex-col border-r border-line bg-sidebar px-3 py-5">
-        <div className="mb-8 flex items-center gap-2 px-3 text-accent">
+        <div className="mb-7 flex items-center gap-2 px-3 text-accent">
           <ShieldIcon />
           <span className="text-sm font-semibold text-fg">Security Hub</span>
         </div>
 
-        <p className="mb-1 px-3 text-[11px] font-medium uppercase tracking-wider text-muted/70">Tools</p>
-        <nav className="space-y-0.5">
-          {toolManifests.map((t) => (
-            <NavItem
-              key={t.id}
-              icon={<RadarIcon />}
-              label={t.name}
-              active={view.kind === "tool" && view.id === t.id}
-              onClick={() => setView({ kind: "tool", id: t.id })}
-            />
-          ))}
-        </nav>
+        {CATEGORIES.map((cat) => (
+          <div key={cat} className="mb-4">
+            <p className="mb-1 px-3 text-[11px] font-medium uppercase tracking-wider text-muted/70">{cat}</p>
+            <nav className="space-y-0.5">
+              {toolManifests
+                .filter((t) => t.category === cat)
+                .map((t) => (
+                  <NavItem
+                    key={t.id}
+                    icon={TOOL_ICONS[t.id]}
+                    label={t.name}
+                    active={view.kind === "tool" && view.id === t.id}
+                    onClick={() => setView({ kind: "tool", id: t.id })}
+                  />
+                ))}
+            </nav>
+          </div>
+        ))}
 
-        <nav className="mt-6 space-y-0.5">
+        <nav className="mt-2 space-y-0.5 border-t border-line pt-4">
           <NavItem icon={<HistoryIcon />} label="History" active={view.kind === "jobs"} onClick={() => setView({ kind: "jobs" })} />
           <NavItem icon={<InfoIcon />} label="About" active={view.kind === "about"} onClick={() => setView({ kind: "about" })} />
         </nav>

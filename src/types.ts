@@ -13,6 +13,8 @@ export type Job = {
   result?: Record<string, unknown> | null;
 };
 
+type OpenPort = { host: string; port: number; service: string; banner: string | null };
+
 export type PortScanResult = {
   summary: {
     hosts: number;
@@ -23,5 +25,89 @@ export type PortScanResult = {
     duration_s: number;
     complete: boolean;
   };
-  open_ports: { host: string; port: number; service: string; banner: string | null }[];
+  open_ports: OpenPort[];
+};
+
+export type VulnResult = {
+  summary: {
+    hosts: number;
+    open_ports: number;
+    critical: number;
+    high: number;
+    medium: number;
+    low: number;
+    risk: string;
+    duration_s: number;
+    complete: boolean;
+    safe_checks: boolean;
+  };
+  findings: {
+    host: string;
+    port: number;
+    severity: "critical" | "high" | "medium" | "low";
+    title: string;
+    description: string;
+    remediation: string;
+    evidence: string | null;
+    references: string[];
+  }[];
+  open_ports: OpenPort[];
+};
+
+type Count = { name: string; packets: number; bytes: number };
+type Named = { name: string; count: number };
+
+export type PcapResult = {
+  summary: {
+    format: string;
+    link_types: string[];
+    packets: number;
+    bytes: number;
+    start: number | null;
+    end: number | null;
+    duration_s: number;
+    warning: string | null;
+    complete: boolean;
+  };
+  protocols: Count[];
+  top_talkers: Count[];
+  conversations: { a: string; b: string; protocol: string; packets: number; bytes: number }[];
+  top_ports: Count[];
+  dns_queries: Named[];
+  tls_servers: Named[];
+  http_requests: Named[];
+};
+
+export type IdsResult = {
+  summary: { packets: number; format: string; high: number; medium: number; warning: string | null; complete: boolean };
+  alerts: {
+    rule: string;
+    severity: "high" | "medium";
+    title: string;
+    detail: string;
+    source: string | null;
+    target: string | null;
+    first_seen: number;
+    count: number;
+  }[];
+  rules: string[];
+};
+
+export type EmailResult = {
+  summary: {
+    subject: string;
+    from_name: string;
+    from_address: string;
+    reply_to: string | null;
+    return_path: string | null;
+    to: string;
+    date: string;
+    score: number;
+    verdict: string;
+  };
+  authentication: { spf: string | null; dkim: string | null; dmarc: string | null };
+  received: { from: string; by: string; date: string }[];
+  links: { url: string; host: string; text: string | null; flags: string[] }[];
+  attachments: { filename: string; content_type: string; size: number; flags: string[] }[];
+  findings: { severity: "high" | "medium" | "low" | "info"; title: string; detail: string; points: number }[];
 };

@@ -39,3 +39,30 @@ export const ShieldIcon = () => (
     <path d="m9.5 10.5 2 1.5-2 1.5M13 14h2" />
   </svg>
 );
+
+export const BugIcon = () => (
+  <svg {...base}>
+    <rect x="7" y="8" width="10" height="12" rx="5" />
+    <path d="M12 12v8M7 13H3M21 13h-4M7 17l-3 2M17 17l3 2M9 8l-2-3M15 8l2-3" />
+  </svg>
+);
+
+export const WaveIcon = () => (
+  <svg {...base}>
+    <path d="M3 12h3l3-7 4 14 3-7h5" />
+  </svg>
+);
+
+export const AlertIcon = () => (
+  <svg {...base}>
+    <path d="M12 3 2 20h20z" />
+    <path d="M12 10v4M12 17h.01" />
+  </svg>
+);
+
+export const MailIcon = () => (
+  <svg {...base}>
+    <rect x="3" y="5" width="18" height="14" rx="2" />
+    <path d="m3 7 9 6 9-6" />
+  </svg>
+);

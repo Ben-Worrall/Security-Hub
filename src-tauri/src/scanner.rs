@@ -362,15 +362,33 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn no_socket_leak_over_repeated_scans() {
+        let _turn = crate::IO_TEST_LOCK.lock().await;
         let open = banner_server().await;
         let ports: Vec<u16> = std::iter::once(open).chain(20000..20200).collect();
-        let fds = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let fds = || -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .map(|e| {
+                    std::fs::read_link(e.path())
+                        .map(|t| t.display().to_string())
+                        .unwrap_or_default()
+                })
+                .filter(|t| t.starts_with("socket:")) // other tests' runtimes open epoll fds in parallel
+                .collect();
+            v.sort();
+            v
+        };
         run_scan(params(ports.clone()), never()).await; // warm-up
         let before = fds();
         for _ in 0..10 {
             run_scan(params(ports.clone()), never()).await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(fds() <= before + 2, "fds {before} -> {}", fds());
+        let after = fds();
+        assert!(
+            after.len() <= before.len() + 2,
+            "sockets {before:?} -> {after:?}"
+        );
     }
 }

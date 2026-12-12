@@ -1,8 +1,19 @@
 mod commands;
+mod email;
+mod ids;
 mod jobs;
 mod net;
+mod pcap;
+mod pcap_analyzer;
+mod report;
 mod scanner;
 mod settings;
+mod text;
+mod vuln;
+
+/// Tests that open sockets or files take turns, so the leak check sees only its own.
+#[cfg(test)]
+static IO_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 use tauri::Manager;
 
@@ -29,6 +40,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::submit_job,
+            commands::submit_file,
+            commands::save_report,
             commands::get_job,
             commands::list_jobs,
             commands::cancel_job,

@@ -4,12 +4,19 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::ipc::{InvokeBody, Request};
+use tauri::{AppHandle, Manager, State};
 
 use crate::jobs::{JobManager, JobView, StopCheck, ToolFuture};
 use crate::net::{parse_ports, parse_target, InputError};
 use crate::scanner::{run_scan, ScanParams};
 use crate::settings::Settings;
+use crate::vuln::{run_vuln_scan, VulnParams};
+
+const MAX_CAPTURE_BYTES: usize = 25 * 1024 * 1024;
+const MAX_EMAIL_BYTES: usize = 10 * 1024 * 1024;
+const VULN_DEFAULT_PORTS: &str =
+    "21,22,23,25,53,80,110,111,135,139,143,443,445,993,995,1433,1521,2049,3306,3389,5432,5900,6379,8000,8008,8080,8443,8888,9200,27017";
 
 pub struct AppState {
     pub jobs: JobManager,
@@ -52,9 +59,50 @@ struct PortScanInput {
     grab_banners: bool,
 }
 
+fn vuln_ports() -> String {
+    VULN_DEFAULT_PORTS.into()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VulnScanInput {
+    target: String,
+    #[serde(default = "vuln_ports")]
+    ports: String,
+    #[serde(default = "default_timeout")]
+    timeout_ms: u64,
+    #[serde(default = "default_concurrency")]
+    concurrency: u64,
+    #[serde(default = "default_true")]
+    safe_checks: bool,
+}
+
+fn vuln_scan_params(raw: serde_json::Value, settings: &Settings) -> Result<VulnParams, InputError> {
+    let input: VulnScanInput =
+        serde_json::from_value(raw).map_err(|e| InputError(format!("Invalid input: {e}")))?;
+    let scan = check_scan(
+        PortScanInput {
+            target: input.target,
+            ports: input.ports,
+            timeout_ms: input.timeout_ms,
+            concurrency: input.concurrency,
+            grab_banners: true,
+        },
+        settings,
+    )?;
+    Ok(VulnParams {
+        scan,
+        safe_checks: input.safe_checks,
+    })
+}
+
 fn port_scan_params(raw: serde_json::Value, settings: &Settings) -> Result<ScanParams, InputError> {
     let input: PortScanInput =
         serde_json::from_value(raw).map_err(|e| InputError(format!("Invalid input: {e}")))?;
+    check_scan(input, settings)
+}
+
+fn check_scan(input: PortScanInput, settings: &Settings) -> Result<ScanParams, InputError> {
     if !(50..=5000).contains(&input.timeout_ms) {
         return Err(InputError(
             "Connect timeout must be between 50 and 5000 ms".into(),
@@ -108,8 +156,122 @@ pub fn submit_job(
                     })
                 })
         }
+        "vuln-scanner" => {
+            let params = vuln_scan_params(params, &state.settings).map_err(|e| e.0)?;
+            state
+                .jobs
+                .submit("vuln-scanner", move |stop: StopCheck| -> ToolFuture {
+                    Box::pin(async move {
+                        serde_json::to_value(run_vuln_scan(params, stop).await)
+                            .map_err(|_| "Could not encode result".to_string())
+                    })
+                })
+        }
         _ => Err("Unknown tool".into()),
     }
+}
+
+/// Run a CPU-bound file analysis off the async runtime.
+fn file_job<T, F>(
+    state: &AppState,
+    tool: &'static str,
+    data: Vec<u8>,
+    analyze: F,
+) -> Result<JobView, String>
+where
+    T: serde::Serialize,
+    F: FnOnce(&[u8], &dyn Fn() -> bool) -> Result<T, String> + Send + 'static,
+{
+    state
+        .jobs
+        .submit(tool, move |stop: StopCheck| -> ToolFuture {
+            Box::pin(async move {
+                let outcome = tauri::async_runtime::spawn_blocking(move || {
+                    let result = analyze(&data, &*stop);
+                    drop(data); // free the file as soon as it is parsed
+                    result.and_then(|r| {
+                        serde_json::to_value(r).map_err(|_| "Could not encode result".to_string())
+                    })
+                })
+                .await;
+                outcome.map_err(|_| "Analysis failed".to_string())?
+            })
+        })
+}
+
+/// Tools that read a file. The window sends the file's bytes as the raw
+/// request body and the tool name in a header, so no file path ever crosses
+/// into this process and nothing is read from disk on the window's behalf.
+#[tauri::command]
+pub fn submit_file(state: State<'_, AppState>, request: Request<'_>) -> Result<JobView, String> {
+    let tool = request
+        .headers()
+        .get("x-tool")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("Missing tool")?;
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Expected file contents".into());
+    };
+    let limit = match tool {
+        "pcap-analyzer" | "intrusion-detector" => MAX_CAPTURE_BYTES,
+        "phishing-analyzer" => MAX_EMAIL_BYTES,
+        _ => return Err("Unknown tool".into()),
+    };
+    if bytes.is_empty() {
+        return Err("The file is empty".into());
+    }
+    if bytes.len() > limit {
+        return Err(format!(
+            "File is too large (limit {} MB)",
+            limit / (1024 * 1024)
+        ));
+    }
+    let data = bytes.clone();
+    match tool {
+        "pcap-analyzer" => file_job(&state, "pcap-analyzer", data, crate::pcap_analyzer::analyze),
+        "intrusion-detector" => file_job(&state, "intrusion-detector", data, crate::ids::detect),
+        _ => file_job(&state, "phishing-analyzer", data, |d, _stop| {
+            crate::email::analyze(d)
+        }),
+    }
+}
+
+/// Save a finished job's report into the Downloads folder. The report is
+/// built here from the stored result, and the file name is chosen here, so
+/// the window cannot pick a path or write arbitrary content.
+#[tauri::command]
+pub fn save_report(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    format: String,
+) -> Result<String, String> {
+    if !valid_job_id(&id) {
+        return Err("Invalid job id".into());
+    }
+    let job = state.jobs.get(&id).ok_or("Job not found")?;
+    let result = job
+        .result
+        .as_ref()
+        .ok_or("This job has no results to save")?;
+    let (contents, ext) = match format.as_str() {
+        "json" => (
+            serde_json::to_string_pretty(result).map_err(|_| "Could not encode result")?,
+            "json",
+        ),
+        "html" if job.tool == "vuln-scanner" => (
+            crate::report::vuln_html(result, &state.info.version),
+            "html",
+        ),
+        "md" if job.tool == "vuln-scanner" => (crate::report::vuln_markdown(result), "md"),
+        _ => return Err("Unsupported report format".into()),
+    };
+    let dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().document_dir())
+        .map_err(|_| "Could not find your Downloads folder")?;
+    crate::report::write_new(&dir, &job.tool, ext, contents.as_bytes())
 }
 
 #[tauri::command]
@@ -188,6 +350,105 @@ mod tests {
         let e = port_scan_params(json!({"target": "127.0.0.1", "ports": "1-1000"}), &settings)
             .unwrap_err();
         assert!(e.0.contains("probes"));
+    }
+
+    /// The real IPC path: raw bytes in the body, tool name in a header.
+    #[test]
+    fn submit_file_over_ipc() {
+        use tauri::ipc::{CallbackFn, InvokeBody};
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+        use tauri::webview::InvokeRequest;
+
+        let settings = s();
+        let app = mock_builder()
+            .manage(AppState {
+                jobs: JobManager::new(settings.clone()),
+                settings,
+                info: AppInfo {
+                    version: "test".into(),
+                    settings_path: String::new(),
+                    settings_error: None,
+                },
+            })
+            .invoke_handler(tauri::generate_handler![submit_file, get_job])
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let call = |cmd: &str, body: InvokeBody, tool: Option<&str>| {
+            let mut headers = tauri::http::HeaderMap::new();
+            if let Some(t) = tool {
+                headers.insert("x-tool", t.parse().unwrap());
+            }
+            get_ipc_response(
+                &webview,
+                InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: "tauri://localhost".parse().unwrap(),
+                    body,
+                    headers,
+                    invoke_key: INVOKE_KEY.into(),
+                },
+            )
+            .map(|r| r.deserialize::<serde_json::Value>().unwrap())
+        };
+
+        let frame = crate::pcap::tests::eth_ipv4(
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            17,
+            &crate::pcap::tests::udp(4000, 53, &crate::pcap::tests::dns_q("lab.test")),
+        );
+        let file = crate::pcap::tests::pcap_file(&[frame]);
+        let job = call(
+            "submit_file",
+            InvokeBody::Raw(file.clone()),
+            Some("pcap-analyzer"),
+        )
+        .unwrap();
+        let id = job["id"].as_str().unwrap().to_string();
+        let mut done = serde_json::Value::Null;
+        for _ in 0..100 {
+            done = call(
+                "get_job",
+                InvokeBody::Json(serde_json::json!({ "id": id })),
+                None,
+            )
+            .unwrap();
+            if done["status"] == "succeeded" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["dns_queries"][0]["name"], "lab.test");
+
+        // Missing header, unknown tool, JSON instead of bytes, empty and oversized files.
+        assert!(call("submit_file", InvokeBody::Raw(file.clone()), None).is_err());
+        assert!(call("submit_file", InvokeBody::Raw(file), Some("rm -rf")).is_err());
+        assert!(call(
+            "submit_file",
+            InvokeBody::Json(serde_json::json!({})),
+            Some("pcap-analyzer")
+        )
+        .is_err());
+        assert!(call(
+            "submit_file",
+            InvokeBody::Raw(Vec::new()),
+            Some("pcap-analyzer")
+        )
+        .is_err());
+        let big = vec![0u8; MAX_EMAIL_BYTES + 1];
+        let err = call(
+            "submit_file",
+            InvokeBody::Raw(big),
+            Some("phishing-analyzer"),
+        )
+        .unwrap_err();
+        assert!(err.as_str().unwrap().contains("too large"));
     }
 
     #[test]
