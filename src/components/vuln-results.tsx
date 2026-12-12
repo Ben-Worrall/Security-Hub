@@ -1,5 +1,5 @@
 import type { VulnResult } from "../types";
-import { Card, Empty, Partial, Section, Stats, Table } from "./ui";
+import { Card, Empty, Partial, Section, Stats, Table, Target } from "./ui";
 
 const RISK_TONE: Record<string, string> = {
   Critical: "text-danger",
@@ -12,6 +12,7 @@ export function VulnResults({ result }: { result: VulnResult }) {
   const s = result.summary;
   return (
     <div className="space-y-6">
+      <Target value={s.target} />
       <Stats
         items={[
           ["Risk", <span className="font-sans text-lg font-semibold">{s.risk}</span>, RISK_TONE[s.risk] ?? "text-accent"],

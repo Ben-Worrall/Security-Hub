@@ -114,3 +114,12 @@ export function bytes(n: number): string {
   }
   return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
 }
+
+export function Target({ value }: { value?: string }) {
+  if (!value) return null;
+  return (
+    <p className="text-xs text-muted">
+      Scanned <span className="font-mono text-fg">{value}</span>
+    </p>
+  );
+}

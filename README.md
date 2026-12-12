@@ -5,7 +5,9 @@ learning security. Download it, install it, and update it with one click.
 
 > **Use responsibly.** Only scan networks you own or have written permission
 > to test. By default the app refuses any target outside private lab ranges
-> (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`).
+> (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Public
+> addresses and hostnames (including DynDNS names) can be scanned only after
+> ticking "I own this target or have permission to scan it".
 
 ## Download
 
@@ -56,7 +58,7 @@ macOS and Linux) instead of bundling a browser. The backend is Rust.
 │      ├─ pcap_analyzer.rs / ids.rs   traffic summary, detections   │
 │      ├─ email.rs     MIME parser and phishing checks              │
 │      ├─ report.rs    escaped HTML/Markdown reports                │
-│      ├─ net.rs       target allowlist, CIDR and port parsing      │
+│      ├─ net.rs       target rules, hostname and port parsing      │
 │      └─ updater      signed updates from GitHub Releases          │
 └───────────────────────────────────────────────────────────────────┘
 ```
@@ -68,13 +70,14 @@ Tauri's IPC.
 
 | Risk | Control |
 |---|---|
-| Scanning networks you don't own | Target allowlist (private ranges by default); IPv4/CIDR only, no hostnames (blocks DNS rebinding); host and probe limits per job |
+| Scanning networks you don't own | Target allowlist (private ranges by default); public targets only after an explicit "I have permission" confirmation; multicast, broadcast and reserved ranges always refused; host and probe limits per job |
+| Hostname tricks (DNS rebinding) | A hostname is resolved once (5 s timeout, at most 4 lookups at a time), the address is checked like a typed IP, and the scan uses that address only; results show both name and address |
 | Hostile data (e.g. service banners) running as code | Banners reduced to printable ASCII and length-capped; React escapes output; CSP allows only bundled scripts and no network access from the page |
 | Malformed or malicious input | All validation in Rust; unknown fields rejected; strict IPv4 parsing (no leading-zero tricks) |
 | Hostile capture files and emails | Hand-written parsers with every read bounds-checked (no panics: fuzz-style tests mutate thousands of inputs); size limits (25 MB captures, 10 MB emails); capped tables, MIME depth and part counts |
 | File access from the interface | Files are sent as bytes; the backend never opens a path from the interface. Reports are built in Rust from stored results and written to Downloads under a generated name that never overwrites |
 | Reports as an attack vector | Every value is escaped; HTML reports carry `default-src 'none'`, so they cannot run scripts |
-| Active checks going too far | Only run against hosts the allowlisted scan reached; read-only probes (banner, `PING`, anonymous login, `GET /`), no exploit payloads; can be switched off |
+| Active checks going too far | Only run against hosts the checked scan reached; read-only probes (banner, `PING`, anonymous login, `GET /`), no exploit payloads; can be switched off |
 | Interface compromise reaching the OS | Only seven app commands plus the updater are exposed; minimal capability permissions; prototype freezing |
 | Malicious or tampered updates | Updates must carry a valid signature from the project's private key (minisign); downloaded over HTTPS from this repo's releases |
 | Resource exhaustion / leaks | Bounded job store with TTL, capped concurrency, per-job timeout, result size cap; sockets closed on drop; socket leak test |

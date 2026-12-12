@@ -119,6 +119,7 @@ export function ToolRunner({ toolId }: { toolId: string }) {
   const text = tool.inputs.filter((i) => i.type === "target" || i.type === "ports");
   const numbers = tool.inputs.filter((i) => i.type === "integer");
   const toggles = tool.inputs.filter((i) => i.type === "boolean");
+  const consents = tool.inputs.filter((i) => i.type === "consent");
   const set = (name: string) => (v: string | number | boolean) => setValues((prev) => ({ ...prev, [name]: v }));
   const busyLabel = tool.file ? "Analyzing…" : "Scanning…";
 
@@ -140,6 +141,9 @@ export function ToolRunner({ toolId }: { toolId: string }) {
                 <Field key={input.name} input={input} value={values[input.name]} onChange={set(input.name)} />
               ))}
             </div>
+            {consents.map((input) => (
+              <Consent key={input.name} input={input} value={Boolean(values[input.name])} onChange={set(input.name)} />
+            ))}
             <div className="grid items-start gap-4 sm:grid-cols-3">
               {numbers.map((input) => (
                 <Field key={input.name} input={input} value={values[input.name]} onChange={set(input.name)} />
@@ -335,6 +339,27 @@ function Field({
       />
       {input.help && <p className="text-[11px] text-muted/80">{input.help}</p>}
     </div>
+  );
+}
+
+function Consent({ input, value, onChange }: { input: ToolInput; value: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <label
+      className={`flex cursor-pointer items-start gap-3 rounded-lg border px-4 py-3 transition ${
+        value ? "border-warn/60 bg-warn/5" : "border-line"
+      }`}
+    >
+      <input
+        type="checkbox"
+        checked={value}
+        onChange={(e) => onChange(e.target.checked)}
+        className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--color-accent)]"
+      />
+      <span className="space-y-0.5">
+        <span className="block text-sm text-fg">{input.label}</span>
+        {input.help && <span className="block text-[11px] text-muted/80">{input.help}</span>}
+      </span>
+    </label>
   );
 }
 

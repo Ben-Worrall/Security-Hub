@@ -8,13 +8,17 @@ use tauri::ipc::{InvokeBody, Request};
 use tauri::{AppHandle, Manager, State};
 
 use crate::jobs::{JobManager, JobView, StopCheck, ToolFuture};
-use crate::net::{parse_ports, parse_target, InputError};
+use crate::net::{is_hostname, parse_ports, parse_target, InputError};
 use crate::scanner::{run_scan, ScanParams};
 use crate::settings::Settings;
 use crate::vuln::{run_vuln_scan, VulnParams};
 
 const MAX_CAPTURE_BYTES: usize = 25 * 1024 * 1024;
 const MAX_EMAIL_BYTES: usize = 10 * 1024 * 1024;
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+/// At most this many hostname lookups run at once, so the window can't tie up
+/// the resolver's thread pool.
+static DNS_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 const VULN_DEFAULT_PORTS: &str =
     "21,22,23,25,53,80,110,111,135,139,143,443,445,993,995,1433,1521,2049,3306,3389,5432,5900,6379,8000,8008,8080,8443,8888,9200,27017";
 
@@ -57,6 +61,8 @@ struct PortScanInput {
     concurrency: u64,
     #[serde(default = "default_true")]
     grab_banners: bool,
+    #[serde(default)]
+    allow_public: bool,
 }
 
 fn vuln_ports() -> String {
@@ -75,31 +81,100 @@ struct VulnScanInput {
     concurrency: u64,
     #[serde(default = "default_true")]
     safe_checks: bool,
+    #[serde(default)]
+    allow_public: bool,
 }
 
-fn vuln_scan_params(raw: serde_json::Value, settings: &Settings) -> Result<VulnParams, InputError> {
-    let input: VulnScanInput =
-        serde_json::from_value(raw).map_err(|e| InputError(format!("Invalid input: {e}")))?;
+fn invalid(e: serde_json::Error) -> InputError {
+    InputError(format!("Invalid input: {e}"))
+}
+
+/// A checked scan plus the target as shown in results ("192.168.1.0/24", or
+/// "home.dyndns.org (82.1.2.3)" for a hostname).
+struct Checked<T> {
+    params: T,
+    target: String,
+}
+
+/// If `target` is a hostname, look it up once and return its first IPv4
+/// address; the scan then uses that address only. Otherwise return it as is.
+async fn resolve(target: &str) -> Result<(String, String), InputError> {
+    let target = target.trim();
+    if !is_hostname(target) {
+        return Ok((target.to_string(), target.to_string()));
+    }
+    let _slot = DNS_SLOTS
+        .try_acquire()
+        .map_err(|_| InputError("Too many name lookups at once; try again".into()))?;
+    let name = target.trim_end_matches('.').to_ascii_lowercase();
+    let lookup = tokio::net::lookup_host((name.as_str(), 0));
+    let addrs = match tokio::time::timeout(DNS_TIMEOUT, lookup).await {
+        Err(_) => return Err(InputError(format!("Looking up {name} timed out"))),
+        Ok(Err(_)) => return Err(InputError(format!("Could not find an address for {name}"))),
+        Ok(Ok(addrs)) => addrs,
+    };
+    let ip = addrs
+        .filter_map(|a| match a.ip() {
+            std::net::IpAddr::V4(v4) => Some(v4),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .next()
+        .ok_or_else(|| InputError(format!("{name} has no IPv4 address")))?;
+    Ok((ip.to_string(), format!("{name} ({ip})")))
+}
+
+async fn vuln_scan_params(
+    raw: serde_json::Value,
+    settings: &Settings,
+) -> Result<Checked<VulnParams>, InputError> {
+    let input: VulnScanInput = serde_json::from_value(raw).map_err(invalid)?;
+    let (ip, target) = resolve(&input.target).await?;
     let scan = check_scan(
         PortScanInput {
-            target: input.target,
+            target: ip,
             ports: input.ports,
             timeout_ms: input.timeout_ms,
             concurrency: input.concurrency,
             grab_banners: true,
+            allow_public: input.allow_public,
         },
         settings,
     )?;
-    Ok(VulnParams {
-        scan,
-        safe_checks: input.safe_checks,
+    Ok(Checked {
+        params: VulnParams {
+            scan,
+            safe_checks: input.safe_checks,
+        },
+        target,
     })
 }
 
-fn port_scan_params(raw: serde_json::Value, settings: &Settings) -> Result<ScanParams, InputError> {
-    let input: PortScanInput =
-        serde_json::from_value(raw).map_err(|e| InputError(format!("Invalid input: {e}")))?;
-    check_scan(input, settings)
+async fn port_scan_params(
+    raw: serde_json::Value,
+    settings: &Settings,
+) -> Result<Checked<ScanParams>, InputError> {
+    let mut input: PortScanInput = serde_json::from_value(raw).map_err(invalid)?;
+    let (ip, target) = resolve(&input.target).await?;
+    input.target = ip;
+    Ok(Checked {
+        params: check_scan(input, settings)?,
+        target,
+    })
+}
+
+/// Encode a result and record which target it was for.
+fn encode_with_target<T: Serialize>(
+    result: &T,
+    target: String,
+) -> Result<serde_json::Value, String> {
+    let mut v = serde_json::to_value(result).map_err(|_| "Could not encode result".to_string())?;
+    if let Some(summary) = v
+        .get_mut("summary")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        summary.insert("target".into(), serde_json::Value::String(target));
+    }
+    Ok(v)
 }
 
 fn check_scan(input: PortScanInput, settings: &Settings) -> Result<ScanParams, InputError> {
@@ -113,7 +188,12 @@ fn check_scan(input: PortScanInput, settings: &Settings) -> Result<ScanParams, I
             "Parallel connections must be between 1 and 256".into(),
         ));
     }
-    let hosts = parse_target(&input.target, &settings.allowed, settings.max_hosts_per_job)?;
+    let hosts = parse_target(
+        &input.target,
+        &settings.allowed,
+        settings.max_hosts_per_job,
+        input.allow_public,
+    )?;
     let ports = parse_ports(&input.ports, 65_535)?;
     let probes = hosts.len() * ports.len();
     if probes > settings.max_probes_per_job {
@@ -139,31 +219,33 @@ fn valid_job_id(id: &str) -> bool {
 }
 
 #[tauri::command]
-pub fn submit_job(
+pub async fn submit_job(
     state: State<'_, AppState>,
     tool: String,
     params: serde_json::Value,
 ) -> Result<JobView, String> {
     match tool.as_str() {
         "port-scanner" => {
-            let scan = port_scan_params(params, &state.settings).map_err(|e| e.0)?;
+            let Checked { params, target } = port_scan_params(params, &state.settings)
+                .await
+                .map_err(|e| e.0)?;
             state
                 .jobs
                 .submit("port-scanner", move |stop: StopCheck| -> ToolFuture {
-                    Box::pin(async move {
-                        serde_json::to_value(run_scan(scan, stop).await)
-                            .map_err(|_| "Could not encode result".to_string())
-                    })
+                    Box::pin(
+                        async move { encode_with_target(&run_scan(params, stop).await, target) },
+                    )
                 })
         }
         "vuln-scanner" => {
-            let params = vuln_scan_params(params, &state.settings).map_err(|e| e.0)?;
+            let Checked { params, target } = vuln_scan_params(params, &state.settings)
+                .await
+                .map_err(|e| e.0)?;
             state
                 .jobs
                 .submit("vuln-scanner", move |stop: StopCheck| -> ToolFuture {
                     Box::pin(async move {
-                        serde_json::to_value(run_vuln_scan(params, stop).await)
-                            .map_err(|_| "Could not encode result".to_string())
+                        encode_with_target(&run_vuln_scan(params, stop).await, target)
                     })
                 })
         }
@@ -309,9 +391,12 @@ mod tests {
         crate::settings::parse(r#"{"allowedTargets": "127.0.0.0/8,10.0.0.0/8"}"#).unwrap()
     }
 
-    #[test]
-    fn applies_defaults() {
-        let p = port_scan_params(json!({"target": "127.0.0.1"}), &s()).unwrap();
+    #[tokio::test]
+    async fn applies_defaults() {
+        let Checked { params: p, target } = port_scan_params(json!({"target": "127.0.0.1"}), &s())
+            .await
+            .unwrap();
+        assert_eq!(target, "127.0.0.1");
         assert_eq!(
             (
                 p.hosts.len(),
@@ -323,8 +408,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejects_bad_input() {
+    #[tokio::test]
+    async fn rejects_bad_input() {
         for bad in [
             json!({}),
             json!({"target": "8.8.8.8"}),
@@ -338,17 +423,63 @@ mod tests {
             json!({"target": ["127.0.0.1"]}),
             json!(null),
             json!("127.0.0.1"),
+            json!({"target": "127.0.0.1", "allow_public": "yes"}),
+            json!({"target": "224.0.0.1", "allow_public": true}),
+            json!({"target": "not a host!", "allow_public": true}),
         ] {
-            assert!(port_scan_params(bad.clone(), &s()).is_err(), "{bad}");
+            assert!(port_scan_params(bad.clone(), &s()).await.is_err(), "{bad}");
         }
     }
 
+    #[tokio::test]
+    async fn public_target_needs_permission() {
+        let blocked = vuln_scan_params(json!({"target": "203.0.113.7"}), &s()).await;
+        assert!(blocked.is_err());
+        let ok = vuln_scan_params(json!({"target": "203.0.113.7", "allow_public": true}), &s())
+            .await
+            .unwrap();
+        assert_eq!(
+            ok.params.scan.hosts,
+            vec![std::net::Ipv4Addr::new(203, 0, 113, 7)]
+        );
+    }
+
+    /// No network needed: a failed lookup is reported by name, and an IP
+    /// target passes through unchanged.
+    #[tokio::test]
+    async fn hostname_is_resolved_once_and_checked() {
+        // A name in the reserved .invalid domain never resolves.
+        let e = port_scan_params(json!({"target": "nothing.invalid"}), &s())
+            .await
+            .err()
+            .unwrap();
+        assert!(e.0.contains("nothing.invalid"), "{}", e.0);
+
+        let (ip, label) = resolve("192.168.1.0/24").await.unwrap();
+        assert_eq!(
+            (ip.as_str(), label.as_str()),
+            ("192.168.1.0/24", "192.168.1.0/24")
+        );
+    }
+
     #[test]
-    fn probe_limit() {
+    fn result_records_target() {
+        let v = encode_with_target(
+            &json!({"summary": {"open": 1}}),
+            "a.example (1.2.3.4)".into(),
+        )
+        .unwrap();
+        assert_eq!(v["summary"]["target"], "a.example (1.2.3.4)");
+    }
+
+    #[tokio::test]
+    async fn probe_limit() {
         let mut settings = s();
         settings.max_probes_per_job = 100;
         let e = port_scan_params(json!({"target": "127.0.0.1", "ports": "1-1000"}), &settings)
-            .unwrap_err();
+            .await
+            .err()
+            .unwrap();
         assert!(e.0.contains("probes"));
     }
 

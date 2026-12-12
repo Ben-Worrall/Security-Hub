@@ -1,8 +1,9 @@
 //! Validation of scan targets and port lists.
 //!
-//! Targets are IPv4 addresses or CIDR ranges only. Hostnames are rejected on
-//! purpose: resolving them would let a name point at an address outside the
-//! allowlist after validation (DNS rebinding).
+//! Targets here are IPv4 addresses or CIDR ranges. A hostname is resolved
+//! once by the caller (see `commands.rs`) and the resulting address is checked
+//! here like any other, then scanned directly, so the name can't later point
+//! somewhere else (DNS rebinding).
 
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -86,21 +87,42 @@ pub fn parse_allowlist(raw: &str) -> Result<Vec<Cidr>, String> {
     Ok(out)
 }
 
-/// Return the hosts of an IP or CIDR range, if all are inside the allowlist.
+/// Addresses that are never scanned, even with permission given: "this
+/// network" (0.0.0.0/8), multicast (224.0.0.0/4), and reserved/broadcast
+/// (240.0.0.0/4, which includes 255.255.255.255).
+const NEVER_SCAN: [Cidr; 3] = [
+    Cidr {
+        base: 0x0000_0000,
+        prefix: 8,
+    },
+    Cidr {
+        base: 0xE000_0000,
+        prefix: 4,
+    },
+    Cidr {
+        base: 0xF000_0000,
+        prefix: 4,
+    },
+];
+
+/// Return the hosts of an IP or CIDR range. Without `allow_public` every host
+/// must be inside the allowlist; with it, any ordinary unicast address is
+/// allowed (the user has confirmed they may scan it).
 pub fn parse_target(
     raw: &str,
     allowed: &[Cidr],
     max_hosts: usize,
+    allow_public: bool,
 ) -> Result<Vec<Ipv4Addr>, InputError> {
     let text = raw.trim();
     if text.contains(':') {
         return err("IPv6 targets are not supported yet");
     }
     if text.is_empty() || text.len() > 18 {
-        return err("Target must be an IPv4 address or CIDR range (no hostnames)");
+        return err("Target must be an IPv4 address, CIDR range or hostname");
     }
     let Some((ip, prefix)) = split_cidr(text) else {
-        return err("Target must be an IPv4 address or CIDR range (no hostnames)");
+        return err("Target must be an IPv4 address, CIDR range or hostname");
     };
 
     // Count before expanding, so a huge range is never built in memory.
@@ -120,10 +142,37 @@ pub fn parse_target(
     if hosts.len() > max_hosts {
         return err(format!("Target range is too large (max {max_hosts} hosts)"));
     }
-    if !hosts.iter().all(|&h| allowed.iter().any(|c| c.contains(h))) {
-        return err("Target is outside the allowed networks");
+    if hosts
+        .iter()
+        .any(|&h| NEVER_SCAN.iter().any(|c| c.contains(h)))
+    {
+        return err("Target includes multicast, broadcast or reserved addresses");
+    }
+    if !allow_public && !hosts.iter().all(|&h| allowed.iter().any(|c| c.contains(h))) {
+        return err(
+            "Target is outside your local networks. To scan a public address, confirm you own it or have permission.",
+        );
     }
     Ok(hosts.into_iter().map(Ipv4Addr::from).collect())
+}
+
+/// True for a DNS name such as "home.dyndns.org": letters, digits and
+/// hyphens in dot-separated labels, at least one dot, and a last label that
+/// isn't all digits (so it can't be mistaken for an IP address).
+pub fn is_hostname(raw: &str) -> bool {
+    let name = raw.strip_suffix('.').unwrap_or(raw);
+    if name.is_empty() || name.len() > 253 || !name.contains('.') {
+        return false;
+    }
+    let labels_ok = name.split('.').all(|l| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    let last = name.rsplit('.').next().unwrap_or("");
+    labels_ok && !last.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Parse "22,80,8000-8100" into a sorted list of unique ports.
@@ -180,15 +229,15 @@ mod tests {
     #[test]
     fn single_ip_and_ranges() {
         assert_eq!(
-            parse_target("192.168.1.5", &allowed(), 256).unwrap(),
+            parse_target("192.168.1.5", &allowed(), 256, false).unwrap(),
             vec![Ipv4Addr::new(192, 168, 1, 5)]
         );
         assert_eq!(
-            parse_target("192.168.1.0/30", &allowed(), 256).unwrap(),
+            parse_target("192.168.1.0/30", &allowed(), 256, false).unwrap(),
             vec![Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(192, 168, 1, 2)]
         );
         assert_eq!(
-            parse_target("192.168.1.4/31", &allowed(), 256)
+            parse_target("192.168.1.4/31", &allowed(), 256, false)
                 .unwrap()
                 .len(),
             2
@@ -198,7 +247,7 @@ mod tests {
     #[test]
     fn rejects_outside_allowlist_or_too_large() {
         for t in ["8.8.8.8", "192.169.0.1", "0.0.0.0/0", "192.0.0.0/8"] {
-            assert!(parse_target(t, &allowed(), 256).is_err(), "{t}");
+            assert!(parse_target(t, &allowed(), 256, false).is_err(), "{t}");
         }
     }
 
@@ -218,14 +267,84 @@ mod tests {
             "1.2.3.4/-1",
             " 1.2.3.4 /24",
         ] {
-            assert!(parse_target(t, &allowed(), 256).is_err(), "{t:?}");
+            assert!(parse_target(t, &allowed(), 256, false).is_err(), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn public_needs_permission() {
+        let msg = parse_target("8.8.8.8", &allowed(), 256, false)
+            .unwrap_err()
+            .0;
+        assert!(msg.contains("permission"), "{msg}");
+        assert_eq!(
+            parse_target("8.8.8.8", &allowed(), 256, true).unwrap(),
+            vec![Ipv4Addr::new(8, 8, 8, 8)]
+        );
+        assert_eq!(
+            parse_target("203.0.113.0/24", &allowed(), 256, true)
+                .unwrap()
+                .len(),
+            254
+        );
+        // The size limit still applies with permission given.
+        assert!(parse_target("8.0.0.0/8", &allowed(), 256, true).is_err());
+    }
+
+    #[test]
+    fn special_addresses_always_blocked() {
+        for t in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "224.0.0.1",
+            "239.255.255.250",
+            "240.0.0.1",
+            "255.255.255.255",
+            "223.255.255.0/23",
+        ] {
+            assert!(parse_target(t, &allowed(), 256, true).is_err(), "{t}");
+        }
+    }
+
+    #[test]
+    fn hostnames() {
+        for ok in [
+            "home.dyndns.org",
+            "my-pc.duckdns.org",
+            "a.b",
+            "example.com.",
+            "x1.no-ip.biz",
+        ] {
+            assert!(is_hostname(ok), "{ok}");
+        }
+        let long_label = format!("{}.com", "a".repeat(64));
+        let too_long = format!("{}com", "abcdefghi.".repeat(26));
+        for bad in [
+            "",
+            "localhost",
+            "1.2.3.4",
+            "1.2.3.4/24",
+            "-bad.com",
+            "bad-.com",
+            "a..b",
+            ".com",
+            "exa mple.com",
+            "exa_mple.com",
+            "ex\u{e4}mple.com",
+            "a.com;ls",
+            "a.com:80",
+            "http://a.com",
+            long_label.as_str(),
+            too_long.as_str(),
+        ] {
+            assert!(!is_hostname(bad), "{bad:?}");
         }
     }
 
     #[test]
     fn huge_range_refused_without_expanding() {
         let start = std::time::Instant::now();
-        assert!(parse_target("127.0.0.0/8", &allowed(), 256)
+        assert!(parse_target("127.0.0.0/8", &allowed(), 256, false)
             .unwrap_err()
             .0
             .contains("too large"));

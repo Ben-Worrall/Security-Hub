@@ -28,8 +28,10 @@ export function AboutView() {
       <div className="rounded-xl border border-line bg-panel p-6 text-sm">
         <p className="font-medium">Safe by default</p>
         <p className="mt-1 text-muted">
-          Scans are limited to private lab ranges: 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12 and
-          192.168.0.0/16. Hostnames are not accepted.
+          Scans stay on your local networks (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16) unless
+          you confirm you own the target or have permission to scan it. Hostnames such as DynDNS names are looked up
+          once and the address found is what gets scanned. Multicast, broadcast and reserved addresses are never
+          scanned.
         </p>
         <p className="mt-4 font-medium">Files stay on this computer</p>
         <p className="mt-1 text-muted">

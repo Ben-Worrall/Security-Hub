@@ -24,6 +24,7 @@ export type PortScanResult = {
     filtered: number;
     duration_s: number;
     complete: boolean;
+    target?: string;
   };
   open_ports: OpenPort[];
 };
@@ -40,6 +41,7 @@ export type VulnResult = {
     duration_s: number;
     complete: boolean;
     safe_checks: boolean;
+    target?: string;
   };
   findings: {
     host: string;

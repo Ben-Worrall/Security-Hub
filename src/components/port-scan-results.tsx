@@ -1,5 +1,5 @@
 import type { PortScanResult } from "../types";
-import { Empty, Partial, Stats, Table } from "./ui";
+import { Empty, Partial, Stats, Table, Target } from "./ui";
 
 // Banners come from untrusted services. They are shown as plain text (React
 // escapes them) and the Rust side already strips control characters.
@@ -7,6 +7,7 @@ export function PortScanResults({ result }: { result: PortScanResult }) {
   const s = result.summary;
   return (
     <div className="space-y-4">
+      <Target value={s.target} />
       <Stats
         items={[
           ["Open", s.open, "text-accent"],

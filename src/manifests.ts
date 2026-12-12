@@ -4,7 +4,7 @@
 export type ToolInput = {
   name: string;
   label: string;
-  type: "target" | "ports" | "integer" | "boolean";
+  type: "target" | "ports" | "integer" | "boolean" | "consent";
   required?: boolean;
   default?: string | number | boolean;
   help?: string;
@@ -35,8 +35,15 @@ const target: ToolInput = {
   label: "Target",
   type: "target",
   required: true,
-  placeholder: "192.168.1.10 or 192.168.1.0/28",
-  help: "IPv4 address or CIDR range inside your lab",
+  placeholder: "192.168.1.10, 192.168.1.0/28 or myhome.duckdns.org",
+  help: "IPv4 address, CIDR range or hostname (DynDNS works)",
+};
+const allowPublic: ToolInput = {
+  name: "allow_public",
+  label: "I own this target or have permission to scan it",
+  type: "consent",
+  default: false,
+  help: "Needed for public IPs and hostnames outside your local network. Scanning systems without permission is illegal in many countries.",
 };
 const timeout: ToolInput = { name: "timeout_ms", label: "Timeout (ms)", type: "integer", default: 500, min: 50, max: 5000 };
 const concurrency: ToolInput = {
@@ -58,6 +65,7 @@ export const toolManifests: ToolManifest[] = [
     action: "Start scan",
     inputs: [
       target,
+      allowPublic,
       { name: "ports", label: "Ports", type: "ports", default: "1-1024", help: "e.g. 22,80,443,8000-8100" },
       timeout,
       concurrency,
@@ -72,6 +80,7 @@ export const toolManifests: ToolManifest[] = [
     action: "Start scan",
     inputs: [
       target,
+      allowPublic,
       { name: "ports", label: "Ports", type: "ports", placeholder: "30 common ports", help: "Leave blank, or e.g. 1-1024" },
       timeout,
       concurrency,
