@@ -1,0 +1,51 @@
+import { useEffect, useState } from "react";
+
+import { api, type AppInfo } from "../api";
+
+export function AboutView() {
+  const [info, setInfo] = useState<AppInfo | null>(null);
+
+  useEffect(() => {
+    let stopped = false;
+    void api.appInfo().then((res) => {
+      if (!stopped && res.ok) setInfo(res.data);
+    });
+    return () => {
+      stopped = true;
+    };
+  }, []);
+
+  return (
+    <div className="space-y-6">
+      <header>
+        <h1 className="text-2xl font-semibold tracking-tight">About</h1>
+        <p className="mt-1 max-w-xl text-sm text-muted">
+          Networking and security tools in one small app. Use them only on networks you own or
+          have written permission to test.
+        </p>
+      </header>
+
+      <div className="rounded-xl border border-line bg-panel p-6 text-sm">
+        <p className="font-medium">Safe by default</p>
+        <p className="mt-1 text-muted">
+          Scans are limited to private lab ranges: 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12 and
+          192.168.0.0/16. Hostnames are not accepted.
+        </p>
+      </div>
+
+      {info && (
+        <dl className="grid gap-4 text-sm sm:grid-cols-2">
+          <div className="rounded-xl border border-line bg-panel p-4">
+            <dt className="text-[11px] font-medium uppercase tracking-wider text-muted">Version</dt>
+            <dd className="mt-1 font-mono">{info.version}</dd>
+          </div>
+          <div className="rounded-xl border border-line bg-panel p-4">
+            <dt className="text-[11px] font-medium uppercase tracking-wider text-muted">Settings file (optional)</dt>
+            <dd className="selectable mt-1 break-all font-mono text-xs">{info.settingsPath}</dd>
+          </div>
+        </dl>
+      )}
+      {info?.settingsError && <p className="text-sm text-warn">{info.settingsError}. Using safe defaults.</p>}
+    </div>
+  );
+}

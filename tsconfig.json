@@ -1,6 +1,6 @@
 {
   "compilerOptions": {
-    "target": "ES2023",
+    "target": "ES2022",
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
@@ -11,11 +11,9 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
     "isolatedModules": true,
-    "esModuleInterop": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "types": ["node"],
-    "paths": { "@shared/*": ["./src/shared/*"] }
+    "types": ["vite/client"]
   },
-  "include": ["src", "tests", "electron.vite.config.ts", "vitest.config.mts"]
+  "include": ["src", "vite.config.ts"]
 }

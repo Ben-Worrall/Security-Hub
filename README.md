@@ -1,7 +1,7 @@
 # Security Hub
 
-A desktop toolkit of networking and cybersecurity tools, built while learning
-security. Download it, install it, and it keeps itself up to date.
+A small desktop app of networking and cybersecurity tools, built while
+learning security. Download it, install it, and update it with one click.
 
 > **Use responsibly.** Only scan networks you own or have written permission
 > to test. By default the app refuses any target outside private lab ranges
@@ -14,56 +14,64 @@ Get the latest installer from the
 
 | OS | File |
 |---|---|
-| Windows | `Security-Hub-Setup-x.y.z.exe` |
-| macOS | `Security-Hub-x.y.z.dmg` |
-| Linux | `Security-Hub-x.y.z.AppImage` |
+| Windows | `Security.Hub_x.y.z_x64-setup.exe` |
+| macOS (Apple silicon / Intel) | `Security.Hub_x.y.z_aarch64.dmg` / `_x64.dmg` |
+| Linux | `.AppImage` (auto-updates) or `.deb` |
 
-Installed copies check for updates every 6 hours and offer to restart when one is ready.
+The app checks for updates when it starts. When one is available, an
+**Update** button appears in the sidebar.
 
 ## Tools
 
 | Tool | Status | What it does |
 |---|---|---|
-| Port Scanner | Done | Multi-threaded TCP connect scan, banner grabbing, service detection |
+| Port Scanner | Done | Concurrent TCP connect scan, banner grabbing, service detection |
 | PCAP Analyzer | Planned | Protocol breakdown, top talkers, timeline from capture files |
 | Lightweight IDS | Planned | Rule-based detection of scans, spoofing, floods, tunnelling (MITRE ATT&CK mapped) |
 | Vulnerability Scanner | Planned | Match discovered services to CVEs, ranked report |
 | Phishing Email Analyzer | Planned | SPF/DKIM/DMARC checks, header tracing, URL reputation |
 
+## Why it is small
+
+Built with [Tauri](https://tauri.app): the interface uses the web view that
+is already part of the operating system (WebView2 on Windows, WebKit on
+macOS and Linux) instead of bundling a browser. The backend is Rust.
+
 ## Architecture
 
 ```
-┌──────────────────────── Electron app ────────────────────────┐
-│  Window (React, sandboxed, no Node.js)                        │
-│      │  window.hub.* — a fixed, small API (preload)           │
-│      ▼                                                        │
-│  Main process (Node.js)                                       │
-│      ├─ IPC handlers: check sender, validate every input      │
-│      ├─ Job manager: bounded queue, timeouts, cancellation    │
-│      ├─ Tools: port scanner (node:net TCP connect)            │
-│      └─ Auto-updater: GitHub Releases, SHA-512 verified       │
-└───────────────────────────────────────────────────────────────┘
+┌────────────────────────── Security Hub ──────────────────────────┐
+│  Interface (React, system web view, strict CSP)                   │
+│      │  invoke("submit_job" | "get_job" | ...)                    │
+│      ▼                                                            │
+│  Rust backend                                                     │
+│      ├─ commands.rs  validates every input (serde, deny unknown)  │
+│      ├─ jobs.rs      bounded queue, timeouts, cancellation        │
+│      ├─ scanner.rs   async TCP connect scan (tokio)               │
+│      ├─ net.rs       target allowlist, CIDR and port parsing      │
+│      └─ updater      signed updates from GitHub Releases          │
+└───────────────────────────────────────────────────────────────────┘
 ```
 
-There is no web server and no open port: the window talks to the main
-process only through Electron IPC.
+No web server and no open ports: the interface talks to Rust only through
+Tauri's IPC.
 
 ## Security design
 
 | Risk | Control |
 |---|---|
 | Scanning networks you don't own | Target allowlist (private ranges by default); IPv4/CIDR only, no hostnames (blocks DNS rebinding); host and probe limits per job |
-| Malicious content (e.g. hostile service banners) reaching code execution | Banners reduced to printable ASCII and length-capped; React escapes output; strict CSP (`script-src 'self'`, `connect-src 'none'`) |
-| Window compromise escalating to the OS | `contextIsolation`, `sandbox`, no `nodeIntegration`, fixed preload API, IPC sender checks |
-| Loading or navigating to untrusted content | UI served from a private `app://` protocol with path-traversal checks; navigation, new windows, webviews and permissions all denied; external links limited to github.com |
-| Tampering with the installed app | Electron fuses: no `RunAsNode`, no `NODE_OPTIONS`, no inspector flags, asar integrity validation, only load app from asar |
-| Malicious updates | Updates only from this repo's GitHub Releases over HTTPS, SHA-512 checked by electron-updater; no downgrades or prereleases |
-| Resource exhaustion / leaks | Bounded job store with TTL, capped concurrency, per-job timeout, result size cap; sockets always destroyed; leak tests in CI |
-| Supply chain | Exact dependency versions, lockfile, GitHub Actions pinned to commit SHAs, `npm audit` in CI |
+| Hostile data (e.g. service banners) running as code | Banners reduced to printable ASCII and length-capped; React escapes output; CSP allows only bundled scripts and no network access from the page |
+| Malformed or malicious input | All validation in Rust; unknown fields rejected; strict IPv4 parsing (no leading-zero tricks) |
+| Interface compromise reaching the OS | Only five app commands plus the updater are exposed; minimal capability permissions; prototype freezing |
+| Malicious or tampered updates | Updates must carry a valid signature from the project's private key (minisign); downloaded over HTTPS from this repo's releases |
+| Resource exhaustion / leaks | Bounded job store with TTL, capped concurrency, per-job timeout, result size cap; sockets closed on drop; socket leak test |
+| Supply chain | Lockfiles, `cargo audit` and `npm audit` in CI, GitHub Actions pinned to commit SHAs |
 
 ## Development
 
-Requires Node.js 22.
+Requires Node.js 22 and Rust (stable). On Linux, also the WebKitGTK
+libraries listed in `.github/workflows/ci.yml`.
 
 ```bash
 npm install
@@ -73,8 +81,7 @@ npm install
 npm run dev
 ```
 
-Run every check (types, lint, tests, leak tests, dead code, audits, Electron
-security scan, Semgrep if installed, end-to-end):
+Run all checks:
 
 ```bash
 ./scripts/check.sh
@@ -82,7 +89,20 @@ security scan, Semgrep if installed, end-to-end):
 
 ## Releasing an update
 
-1. Bump `version` in `package.json` (e.g. `0.2.0`) and commit.
+One-time setup:
+
+1. Generate the update signing key **on your own computer** (keep the private key safe; if it is lost, existing installs can no longer be updated):
+
+```bash
+npx tauri signer generate -w ~/.tauri/security-hub.key
+```
+
+2. In the GitHub repo, go to Settings → Secrets and variables → Actions and add `TAURI_SIGNING_PRIVATE_KEY` (the contents of the `.key` file) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+3. Put the contents of the `.key.pub` file into `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`.
+
+Each release:
+
+1. Bump `version` in `src-tauri/tauri.conf.json` and `package.json` (e.g. `0.2.0`) and commit.
 2. Tag and push:
 
 ```bash
@@ -93,19 +113,18 @@ git tag v0.2.0
 git push origin main --tags
 ```
 
-GitHub Actions builds Windows, macOS and Linux installers and publishes them
-to Releases. Installed apps update automatically.
+GitHub Actions builds the installers, signs the update files and publishes
+them. Installed apps show **Update** the next time they start.
 
-**Code signing (optional, recommended):** without a certificate, Windows
-shows a SmartScreen warning on first install, and macOS needs a signed app
-for auto-updates. Add `CSC_LINK` and `CSC_KEY_PASSWORD` as repository secrets
-when you have certificates.
+**Code signing (optional):** unsigned installers show a warning on first
+install (Windows SmartScreen, macOS Gatekeeper). Updates still work, because
+they are verified with the signing key above.
 
 ## Settings
 
-Optional `settings.json` in the app's data folder (path shown on the About
-page). Unknown keys or out-of-range values are rejected and the safe
-defaults are used.
+Optional `settings.json` in the app's config folder (path shown on the About
+page). Unknown keys or out-of-range values are rejected and the safe defaults
+are used.
 
 ```json
 {

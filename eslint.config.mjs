@@ -4,27 +4,18 @@ import globals from "globals";
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(
-  { ignores: ["out/", "dist/", "node_modules/"] },
+  { ignores: ["dist/", "node_modules/", "src-tauri/"] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    files: ["src/renderer/**/*.{ts,tsx}"],
+    files: ["src/**/*.{ts,tsx}"],
     languageOptions: { globals: globals.browser },
     plugins: { "react-hooks": reactHooks },
     rules: reactHooks.configs.recommended.rules,
   },
   {
-    files: ["src/main/**/*.ts", "src/preload/**/*.ts", "tests/**/*.ts", "*.config.ts"],
-    languageOptions: { globals: globals.node },
-  },
-  {
-    // Playwright test: Node script whose evaluate() callbacks run in the app window.
-    files: ["tests/e2e/**/*.mjs"],
-    languageOptions: { globals: { ...globals.node, ...globals.browser } },
-  },
-  {
     rules: {
-      // Security-relevant rules: no eval-like code anywhere.
+      // Security-relevant: no eval-like code anywhere.
       "no-eval": "error",
       "no-implied-eval": "error",
       "no-new-func": "error",
