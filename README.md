@@ -10,7 +10,7 @@ learning security. Download it, install it, and update it with one click.
 ## Download
 
 Get the latest installer from the
-[Releases page](https://github.com/Ben-Worrall/security-hub/releases/latest):
+[Releases page](https://github.com/Ben-Worrall/Security-Hub/releases/latest):
 
 | OS | File |
 |---|---|

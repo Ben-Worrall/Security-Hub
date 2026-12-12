@@ -34,7 +34,7 @@
   "author": "Ben-Worrall",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Ben-Worrall/security-hub.git"
+    "url": "https://github.com/Ben-Worrall/Security-Hub.git"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",

@@ -41,7 +41,7 @@
   "plugins": {
     "updater": {
       "pubkey": "REPLACE_WITH_YOUR_UPDATER_PUBLIC_KEY",
-      "endpoints": ["https://github.com/Ben-Worrall/security-hub/releases/latest/download/latest.json"],
+      "endpoints": ["https://github.com/Ben-Worrall/Security-Hub/releases/latest/download/latest.json"],
       "windows": { "installMode": "passive" }
     }
   }
