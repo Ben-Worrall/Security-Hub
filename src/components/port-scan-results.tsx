@@ -17,6 +17,11 @@ export function PortScanResults({ result }: { result: PortScanResult }) {
         ]}
       />
       <Partial show={!s.complete} />
+      {s.filtered > 0 && navigator.userAgent.includes("Windows") && (
+        <p className="text-xs text-muted">
+          On Windows, closed ports can show as filtered with short timeouts. Open ports are unaffected.
+        </p>
+      )}
       {result.open_ports.length === 0 ? (
         <Empty>No open ports found.</Empty>
       ) : (

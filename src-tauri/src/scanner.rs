@@ -307,8 +307,15 @@ mod tests {
         let open = banner_server().await;
         let closed = free_port().await;
         let r = run_scan(params(vec![open, closed]), never()).await;
+        // Windows retries a refused connection for about a second, so with a
+        // short timeout a closed port can show as filtered there.
+        let closed_or_filtered = if cfg!(windows) {
+            r.summary.closed + r.summary.filtered
+        } else {
+            r.summary.closed
+        };
         assert_eq!(
-            (r.summary.open, r.summary.closed, r.summary.complete),
+            (r.summary.open, closed_or_filtered, r.summary.complete),
             (1, 1, true)
         );
         let entry = &r.open_ports[0];
