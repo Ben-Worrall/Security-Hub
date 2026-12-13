@@ -11,6 +11,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,6 +22,7 @@ use crate::jobs::{valid_id, JobView, Status};
 pub const MAX_ENTRIES: usize = 200;
 const MAX_INDEX_BYTES: u64 = 1024 * 1024;
 const MAX_LABEL_CHARS: usize = 120;
+const ORPHAN_MIN_AGE: Duration = Duration::from_secs(600);
 const TOOLS: [&str; 5] = [
     "port-scanner",
     "vuln-scanner",
@@ -77,6 +79,39 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// Delete result files the index doesn't list (left by a crash, a damaged
+/// index, or entries dropped over the limit) and leftover temporary files,
+/// so disk use can't grow without bound. Only `.json` and `.tmp` files
+/// directly in the history folder are touched, and only once they are
+/// `min_age` old, so a second copy of the app running at the same time
+/// can't lose a result it is still saving.
+fn remove_orphans(dir: &Path, index: &[Entry], min_age: Duration) {
+    let Ok(listing) = fs::read_dir(dir) else {
+        return;
+    };
+    let keep: std::collections::HashSet<&str> = index.iter().map(|e| e.id.as_str()).collect();
+    for item in listing.flatten().take(10_000) {
+        let name = item.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let orphan = match name.rsplit_once('.') {
+            Some((_, "tmp")) => true,
+            Some((stem, "json")) => name != "index.json" && !keep.contains(stem),
+            _ => false,
+        };
+        // file_type doesn't follow links; removing a link never touches its target.
+        let is_dir = item.file_type().is_ok_and(|t| t.is_dir());
+        let old_enough = item
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= min_age);
+        if orphan && !is_dir && old_enough {
+            let _ = fs::remove_file(item.path());
+        }
+    }
+}
+
 fn short(text: &str) -> String {
     // `clean` may add an ellipsis after the limit, hence the - 1.
     crate::text::clean(text, MAX_LABEL_CHARS - 1)
@@ -107,14 +142,21 @@ impl History {
     /// Open (or start) the history in `dir`. A missing or broken index just
     /// means an empty history.
     pub fn open(dir: PathBuf, max_result_bytes: usize) -> Self {
-        let mut index: Vec<Entry> = read_capped(&dir.join("index.json"), MAX_INDEX_BYTES)
+        // Entries are read one by one, so a single bad entry is dropped
+        // instead of hiding the whole history.
+        let raw: Vec<Value> = read_capped(&dir.join("index.json"), MAX_INDEX_BYTES)
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        index.retain(Entry::is_valid);
+        let mut index: Vec<Entry> = raw
+            .into_iter()
+            .filter_map(|v| Entry::deserialize(v).ok())
+            .filter(Entry::is_valid)
+            .collect();
         let mut seen = std::collections::HashSet::new();
         index.retain(|e| seen.insert(e.id.clone()));
         let start = index.len().saturating_sub(MAX_ENTRIES);
         index.drain(..start);
+        remove_orphans(&dir, &index, ORPHAN_MIN_AGE);
         Self {
             dir,
             index: Mutex::new(index),
@@ -291,8 +333,13 @@ mod tests {
             {"id": "job-id-number-00000003", "tool": "port-scanner", "status": "succeeded", "created_at": 1.0, "finished_at": null, "label": "ok"}
         ]);
         fs::write(dir.join("index.json"), bad.to_string()).unwrap();
-        // One unknown field makes the whole index unreadable: start empty.
-        assert!(History::open(dir.clone(), 1024).list().is_empty());
+        // Bad entries are dropped one by one; the good one survives.
+        let ids: Vec<String> = History::open(dir.clone(), 1024)
+            .list()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(ids, ["job-id-number-00000003"]);
 
         let only_bad_ids = json!([
             {"id": "../outside", "tool": "port-scanner", "status": "succeeded", "created_at": 1.0, "finished_at": null, "label": "x"},
@@ -315,6 +362,36 @@ mod tests {
         fs::write(dir.join("index.json"), "garbage").unwrap();
         assert!(History::open(dir.clone(), 1024).list().is_empty());
         let _ = fs::remove_file(outside);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphaned_files_are_cleaned_up() {
+        let dir = test_dir("orphans");
+        let h = History::open(dir.clone(), 1024 * 1024);
+        h.record(&job(1)).unwrap();
+        let kept = dir.join(format!("{}.json", job(1).id));
+        let orphan = dir.join("job-id-number-00000009.json");
+        let tmp = dir.join("index.tmp");
+        let unrelated = dir.join("notes.txt");
+        let subdir = dir.join("folder.json");
+        for p in [&orphan, &tmp, &unrelated] {
+            fs::write(p, "x").unwrap();
+        }
+        fs::create_dir(&subdir).unwrap();
+
+        // Fresh files are left alone (another copy of the app may be saving them).
+        let h = History::open(dir.clone(), 1024 * 1024);
+        assert_eq!(h.list().len(), 1);
+        assert!(orphan.exists() && tmp.exists());
+
+        remove_orphans(&dir, &h.list(), Duration::ZERO);
+        assert!(kept.exists() && unrelated.exists() && subdir.exists());
+        assert!(!orphan.exists() && !tmp.exists());
+
+        // With a damaged index, the unlisted results are cleaned up too.
+        remove_orphans(&dir, &[], Duration::ZERO);
+        assert!(!kept.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

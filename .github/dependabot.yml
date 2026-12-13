@@ -1,5 +1,6 @@
 # Weekly pull requests when a dependency or a pinned GitHub Action has an
-# update, grouped so there is one PR per ecosystem instead of dozens.
+# update. Minor and patch updates are grouped (one PR per ecosystem); a major
+# version gets its own PR, so one breaking update can't hold back safe ones.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -9,6 +10,7 @@ updates:
     groups:
       rust:
         patterns: ["*"]
+        update-types: [minor, patch]
   - package-ecosystem: npm
     directory: /
     schedule:
@@ -16,6 +18,7 @@ updates:
     groups:
       javascript:
         patterns: ["*"]
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -23,3 +26,4 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+        update-types: [minor, patch]
